@@ -1,0 +1,216 @@
+============================== VERSION.txt (6 bytes, utf-8-sig)
+0.1.1
+
+============================== 浣跨敤璇存槑.txt (1392 bytes, utf-8-sig)
+FeatProp 半自动标注 · 特征传播服务  版本 0.1.1
+
+一、系统要求
+  Windows 10 / 11 64 位。无需联网，无需另装 Python。磁盘空间约 350 MB。
+
+二、安装
+  1. 把压缩包完整解压到任意目录（不要直接在压缩包里双击运行）。
+  2. 双击 install.bat。默认安装到 %LOCALAPPDATA%\FeatProp，无需管理员权限，并在桌面创建快捷方式。
+     想装到其他目录：在命令行运行  install.bat D:\FeatProp
+  3. 运行安装目录里的 selftest.bat 自检，看到“[通过]”即可使用。
+
+  不想安装也可以：解压后直接双击 start_service.bat（绿色运行）。
+
+三、启动服务
+  双击桌面“FeatProp 特征传播服务”，或运行 start_service.bat。
+  默认地址 http://127.0.0.1:8765 ，浏览器打开 http://127.0.0.1:8765/docs 可查看并试用全部接口。
+  换端口：start_service.bat 8766
+  关闭窗口即停止服务。
+
+四、PowerCAM 对接
+  接口清单与调用流程见 app\README.md。
+  参数（阈值、颜色、缝合容差等）在 app\featprop\params.yaml，修改后重启服务生效。
+
+五、卸载
+  运行安装目录里的 uninstall.bat。
+
+六、生成正式 setup.exe（可选）
+  在任意 Windows 电脑上安装 Inno Setup 6，打开 installer\FeatProp.iss，点“编译”，
+  即在 installer\Output 下得到 FeatProp-Setup-0.1.1.exe。
+
+============================== app/README.md (5899 bytes, utf-8-sig)
+# featprop · 半自动标注特征传播引擎 v0.1
+
+机器只做两件事：**传播**（点一个种子面，按几何规则把整个特征长出来）和**测量**（自动填属性卡）。
+特征类型由人判断。前端方案 B：PowerCAM（C#）在 PowerMill 里点选面，再调用本服务。
+
+## 目录
+
+```
+featprop/
+  params.yaml     参数字典（所有阈值，带版本号）
+  geometry.py     L0 预处理：STEP→面属性、带边类型的邻接图（凹/凸/相切）、同轴组
+  grow.py         按代价从低到高生长（瓶颈代价）：调阈值不用重新生长；挂起面按片分组；已标注面作屏障
+  features.py     各特征规则包（种子归一化＋吸收/穿越/停止代价）、坡度四类自动、刻字簇、类型推荐
+  measure.py      属性卡自动测量＋结构完整性质量门
+  session.py      草稿／隐式确认／Tab／±阈值／收挂起片／查找相似／补集／埋点／覆盖率／导出
+  service.py      HTTP 接口（FastAPI）
+tests/
+  make_parts.py   生成测试件（孔、镶件位、圆角坑、锥坑、行位槽、虎口、被孔切断的流道、刻字）
+  test_engine.py  种子不变性＋各特征生长与测量
+  test_service.py 模拟 PowerCAM 一轮标注
+```
+
+## 安装与运行
+
+```bash
+pip install -r requirements.txt
+python -m pytest -q tests                                 # 16 项测试
+uvicorn featprop.service:app --host 127.0.0.1 --port 8765
+```
+
+几何内核为 OCP（cadquery-ocp，OpenCascade 7.8+）。
+
+## 面编号
+
+引擎面号 = `TopExp.MapShapes(shape, FACE)` 的 1 起始索引。
+如果 PowerMill 里的曲面编号对不上，用 `GET /models/{id}/faces` 返回的 `centroid` / `sample_point` 按位置匹配
+（建议在 PowerCAM 里做一次“面号 ↔ PowerMill 曲面”映射表并缓存）。
+
+## 接口
+
+| 方法 | 路径 | 用途 | 对应操作 |
+|---|---|---|---|
+| POST | `/models/load` `{path, operator}` | 加载 STEP，返回模型号、坡度四类自动结果、刻字簇 | 打开模具 |
+| GET | `/models/{id}/faces` | 面表（类型、面积、质心、采样点、坡度类、标签） | 面号对照 |
+| GET | `/models/{id}/preview?seed_face=` | 只预览、不改草稿 | 选中未确认时 |
+| POST | `/models/{id}/grow` `{seed_face, feature_type?}` | 点击种子：先隐式确认上一个草稿，再按 Top-1 推荐生长 | 左键 |
+| POST | `/models/{id}/draft/type` `{feature_type}` | 改类型 | 数字键 1/2/3 |
+| POST | `/models/{id}/draft/alternative` | 切换候选解 | Tab |
+| POST | `/models/{id}/draft/step` `{direction:±1}` | 逐档调阈值（只停在结果会变化的档位） | +/- |
+| POST | `/models/{id}/draft/threshold` `{tau}` | 直接设阈值（不计点击） | 预留给滑条 |
+| POST | `/models/{id}/draft/include_patch` `{index}` | 收一整片挂起面 | 点灰色片 |
+| POST | `/models/{id}/draft/edit` `{add, remove}` | 逐面加减（兜底） | Ctrl/Alt＋单击 |
+| POST | `/models/{id}/draft/confirm` / `discard` | 显式确认 / 放弃 | Enter / Esc |
+| POST | `/models/{id}/similar` | 查找相似，默认全选 | F |
+| POST | `/models/{id}/similar/confirm` `{exclude}` | 批量保存（只传剔除的编号） | 确认 |
+| POST | `/models/{id}/complement/parting` | 胶位面标完后按补集生成分型面 | P |
+| POST | `/models/{id}/text/box` `{face_ids}` | 框选刻字 | 框选 |
+| GET | `/models/{id}/records` / `coverage` / `click_report` | 记录 / 覆盖率 / 按类型的点击报表 | 仪表盘 |
+| POST | `/models/{id}/export` `{path?}` | 导出：层（层名=特征名）、颜色、记录、坡度、埋点 | 落层 |
+
+草稿返回字段：`faces`、`passed_faces`（穿越但不计入，如流道跨过的孔）、`pending_patches`、
+`attributes`、`gate_errors`、`recommended`、`tau`、`presets`、`click_count`、`color`。
+质量门不通过时，`confirm` 或下一次 `grow` 返回 `status: "blocked"`，草稿保留。
+
+## PowerCAM 侧调用示意（C#）
+
+```csharp
+var http = new HttpClient { BaseAddress = new Uri("http://127.0.0.1:8765") };
+var body = new StringContent("{\"seed_face\":" + faceId + "}", Encoding.UTF8, "application/json");
+var json = await (await http.PostAsync($"/models/{modelId}/grow", body)).Content.ReadAsStringAsync();
+// 解析 faces → 在 PowerMill 中高亮；pending_patches → 灰显；attributes → 属性卡
+```
+
+## 已在测试件上验证
+
+- 种子不变性：镶件位、圆角坑（含 8 个圆角面）、锥坑、虎口，点哪个面结果都一样；
+- 孔：一次点击收全孔身＋孔底，量出 Ø4、深 10、盲孔、孔口坐标；F 找到另外两个同规格孔，3 个孔共 2 次操作；
+- 凹陷类：按你确认的坑位规则判定（围壁全垂直→不是坑位；底不平、Ø3 刀够不到底、开口/底面积比 >1→坑位），并给出坑位／镶件位／行位槽建议；
+- 流道：被 Ø8 孔切断的两段流道一次长全，孔只穿越、不计入；
+- 刻字：“73 B” 合并为一个刻字特征，深 0.3；
+- 屏障与补集：已标注的面不会被再次吞掉；分型面按补集生成；
+- 质量门：围壁不足时拦截保存。
+
+## 限制与待办
+
+1. **胶位面、虎口、分型面是第一版启发式**，必须在真实模具上调参（`params.yaml`）。测试件不能代表真实胶位面的复杂度。
+2. 流道目前支持圆/半圆（圆柱、圆环）和梯形（平面壁）截面；自由曲面截面流道只能靠相切边延伸。
+3. 坑位内切圆按底面 XY 投影计算，适用于朝上的底面。
+4. 拔模方向固定为 `pull_direction`（默认 +Z）。侧向（行位方向）特征暂不单独处理。
+5. 胶位面颜色在两份资料里不一致（102/102/204 与 255/128/255），目前取图例的值，请确认。
+6. 图例中没有给出孔、坑位、镶件位、刻字的颜色，导出时为 null，由 PowerCAM 填写。
+
+============================== install.bat (1072 bytes, gbk)
+@echo off
+setlocal
+rem FeatProp 安装：复制到用户目录（无需管理员权限），创建桌面快捷方式。
+rem 用法：install.bat [安装目录]   默认 %LOCALAPPDATA%\FeatProp
+set "SRC=%~dp0"
+set "DEST=%~1"
+if "%DEST%"=="" set "DEST=%LOCALAPPDATA%\FeatProp"
+echo 安装 FeatProp 0.1.1 到：%DEST%
+if exist "%DEST%\python\python.exe" echo 检测到旧版本，将覆盖（数据与参数文件请自行备份 app\featprop\params.yaml）。
+robocopy "%SRC%." "%DEST%" /E /NFL /NDL /NJH /NJS /NP /XF install.bat /XD installer >nul
+if errorlevel 8 (
+  echo [失败] 复制文件出错，请检查磁盘空间与目录权限。
+  pause
+  exit /b 1
+)
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\FeatProp 特征传播服务.lnk');" ^
+  "$s.TargetPath='%DEST%\start_service.bat'; $s.WorkingDirectory='%DEST%'; $s.Description='FeatProp 半自动标注特征传播服务'; $s.Save()"
+echo 已创建桌面快捷方式「FeatProp 特征传播服务」。
+echo.
+echo 下一步：运行 "%DEST%\selftest.bat" 自检，然后双击桌面快捷方式启动服务。
+pause
+endlocal
+
+============================== start_service.bat (668 bytes, gbk)
+@echo off
+setlocal
+rem FeatProp 特征传播服务启动脚本。用法：start_service.bat [端口] [监听地址]
+set "ROOT=%~dp0"
+set "PORT=%~1"
+if "%PORT%"=="" set "PORT=8765"
+set "HOST=%~2"
+if "%HOST%"=="" set "HOST=127.0.0.1"
+set "PYTHONPATH=%ROOT%app"
+set "PYTHONUTF8=1"
+title FeatProp 特征传播服务 %HOST%:%PORT%
+echo 正在启动 FeatProp 服务：http://%HOST%:%PORT%
+echo 接口文档：http://%HOST%:%PORT%/docs
+echo 关闭本窗口即停止服务。
+"%ROOT%python\python.exe" -m uvicorn featprop.service:app --host %HOST% --port %PORT%
+if errorlevel 1 (
+  echo.
+  echo 服务启动失败。常见原因：端口 %PORT% 已被占用，可改用其他端口，例如 start_service.bat 8766
+  pause
+)
+endlocal
+
+============================== selftest.bat (539 bytes, gbk)
+@echo off
+setlocal
+rem 自检：用内置测试件跑全部测试，结果写入 selftest_report.txt
+set "ROOT=%~dp0"
+set "PYTHONPATH=%ROOT%app"
+set "PYTHONUTF8=1"
+cd /d "%ROOT%app"
+echo 正在自检，约需 10-30 秒……
+"%ROOT%python\python.exe" -m pytest -q -p no:cacheprovider tests > "%ROOT%selftest_report.txt" 2>&1
+if errorlevel 1 (
+  echo [失败] 自检未通过，请把 selftest_report.txt 发给开发人员。
+) else (
+  echo [通过] 自检通过，可以使用。
+)
+type "%ROOT%selftest_report.txt" | findstr /r /c:"passed" /c:"failed" /c:"error"
+pause
+endlocal
+
+============================== uninstall.bat (623 bytes, gbk)
+@echo off
+setlocal
+rem FeatProp 卸载：删除桌面快捷方式与安装目录。
+set "DEST=%~dp0"
+if "%DEST:~-1%"=="\" set "DEST=%DEST:~0,-1%"
+if /i not "%~1"=="--run" (
+  copy /y "%~f0" "%TEMP%\featprop_uninstall.bat" >nul
+  "%TEMP%\featprop_uninstall.bat" --run "%DEST%"
+  exit /b
+)
+set "DEST=%~2"
+choice /m "确定要卸载 FeatProp（%DEST%）吗"
+if errorlevel 2 exit /b
+del "%USERPROFILE%\Desktop\FeatProp 特征传播服务.lnk" >nul 2>&1
+powershell -NoProfile -Command "Remove-Item ([Environment]::GetFolderPath('Desktop')+'\FeatProp 特征传播服务.lnk') -ErrorAction SilentlyContinue"
+rmdir /s /q "%DEST%"
+echo 已卸载。
+pause
+
+============================== VERSION.txt (6 bytes, utf-8-sig)
+0.1.1

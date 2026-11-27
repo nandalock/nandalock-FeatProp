@@ -1,0 +1,39 @@
+{
+	"type" : "Project",
+	"time" : "1795679207",
+	"version" : "0"
+}
+{
+	"Programmer" "S" "创建此项目的程序员姓名。" "8c63f9086b07e3e100006e1100000000" : "jk",
+	"Customer" "S" "项目所涉及的用户名称。" "8c63fee86b07e3e100006e1300000000" : "",
+	"TextBlocks" "M" "文本对象占位符。" "8c63fa086b07e3e100006e1500000000" : {
+	},
+	"HoleTagCatalog" "S" "此项目最后用过的目录。" "8c6404286b07e3e100006e1700000000" : "",
+	"FusionProductionJob" : {
+		"Name" : "${project_pathname(1)}",
+		"Instructions" : "${Project.Notes}",
+		"Tags" : (
+		),
+		"TaskList" : (
+		)
+	},
+	"A360" "M" "此PowerMill项目的A360设置。" : {
+		"Hub" "S" "A360 Hub ID" : "",
+		"Folder" "S" "A360 文件夹 ID" : "",
+		"Project" "S" "A360 项目 ID" : ""
+	},
+	"ThicknessSets" "M" "余量设置占位符。" "8c6404c86b07e3e100006e1d00000000" : {
+	},
+	"PartName" "S" "此项目的零件名称。" "8c6400286b07e3e100006e1f00000000" : "",
+	"ProjectHistory" "LM" "项目历史。" "8c6407e86b07e3e100006e2100000000" : (
+		{
+			"ClientName" "S" "客户产品名称。" "8c640a686b07e3e100006e2300000000" : "PowerMill",
+			"ClientVersion" "S" "客户产品版本。" "8c640d486b07e3e100006e2500000000" : "2026000",
+			"DmkCodebase" "S" "Delcam libraries codebase 编号。" "8c6411a86b07e3e100006e2700000000" : "2026004"
+		}
+	),
+	"Tolerances" "M" "公差值占位符。" "8c640f086b07e3e100006e2900000000" : {
+	},
+	"OrderNumber" "S" "此项目排序编号。" "8c640e886b07e3e100006e2b00000000" : "",
+	"Notes" "S" "项目便笺。" "8c641b686b07e3e100006e2d00000000" : ""
+}
