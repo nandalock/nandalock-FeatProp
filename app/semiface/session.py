@@ -7,7 +7,7 @@ import json
 import numpy as np
 
 from .enclosure import find_enclosed_faces
-from .features import (POCKET_TYPES, auto_slope, detect_gate_followups, gate_candidates, hole_like,
+from .features import (POCKET_TYPES, auto_slope, gate_candidates, hole_like,
                        make_rule, recommend, text_clusters)
 from .geometry import Model, load_model
 from .grow import GrowthResult, grow
@@ -314,8 +314,11 @@ class Session:
         if len(attached) != len(attached_map):
             attrs.update(attached_faces=attached, attached_face_count=len(attached),
                          attached_area=round(sum(self.m.faces[f].area for f in attached), 3))
-        gate_sources = fs + [f for f in attached if attached_map[f]["role"] != "low_level"]
-        followups = self._draft_followups(d, gate_sources, passed, attrs)
+        # 草稿阶段也显示水口候选；确认后会基于最终流道网络重新扫描并入队。
+        if d.ftype == "流道":
+            followups = self._runner_followups(d, fs, passed, attached)
+        else:
+            followups = self._draft_followups(d, fs, passed, attrs)
         paint = sorted(set(fs) | set(passed) | set(attached) | set(context)) if d.ftype in ("虎口", "流道") else fs
         related = self._related_gate_features(d, fs, attrs)
         if related:
@@ -348,7 +351,10 @@ class Session:
         paint = sorted(set(v["paint_faces"]).difference(*(x["faces"] for x in related)))
         rec = self._make_record(d.ftype, v["faces"], paint, d.seed, d.result, v["attributes"],
                                 d.click_count, d.added, d.removed, d.type_changed, status)
-        self._enqueue_followups(v.get("followups", []), rec["feature_id"])
+        if d.ftype == "流道":
+            self._enqueue_followups(self._scan_runner_gates(d, v), rec["feature_id"])
+        else:
+            self._enqueue_followups(v.get("followups", []), rec["feature_id"])
         related_records = []
         for item in related:
             feature_type, faces, seed = item["feature_type"], item["faces"], item["seed_face"]
@@ -377,21 +383,40 @@ class Session:
             return self._gate_followups(d.seed, attrs)
         return []
 
-    def _runner_followups(self, d: Draft, fs: list[int], passed: list[int]) -> list[dict]:
-        key = (frozenset(fs), frozenset(passed), tuple(sorted(self.labels.items())))
+    def _runner_followups(self, d: Draft, fs: list[int], passed: list[int],
+                          attached=()) -> list[dict]:
+        key = (frozenset(fs), frozenset(attached), frozenset(passed),
+               tuple(sorted(self.labels.items())))
         if d.followup_key == key:
             return list(d.followups)
-        cached_key, cached = d.result.ctx.get("runner_followups", (None, []))
-        d.followups = cached if cached_key == key else detect_gate_followups(self.m, fs, passed, self, self.params)
-        claimed = set((d.result.ctx.get("runner_attachments") or {}).keys())
+        gate_view = {"faces": list(fs), "attached_faces": list(attached),
+                     "passed_faces": list(passed)}
+        d.followups = self._scan_runner_gates(d, gate_view)
+        d.followup_key = key
+        return list(d.followups)
+
+    def _scan_runner_gates(self, d, v):
+        """流道确认后，从最终流道网络边界扫描水口候选。"""
+        attached_map = runner_attachments(d.result)
+        attached = set(v.get("attached_faces") or ()) & set(attached_map)
+        runner_network = set(v["faces"]) | attached
+        passed = set(v.get("passed_faces") or ())
+        gate_sources = set(v["faces"]) | {
+            f for f in attached if attached_map[f].get("role") != "low_level"
+        }
+        candidates = [
+            info for info, _ in gate_candidates(
+                self.m, runner_network, passed, self, self.params,
+                source_faces=gate_sources)
+        ]
+        claimed = set(attached_map)
         if claimed:
-            d.followups = [
-                info for info in d.followups
+            candidates = [
+                info for info in candidates
                 if not ({info["seed_face"], *info.get("outlet_faces", ()),
                          *info.get("end_platform_faces", ())} & claimed)
             ]
-        d.followup_key = key
-        return list(d.followups)
+        return candidates
 
     def _gate_runner_network(self, ctx):
         source = ctx["source_runner"]

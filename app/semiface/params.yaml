@@ -2,8 +2,8 @@
 # 单位：mm / 度。拔模方向默认 +Z。
 # 所有阈值改这里，不改代码；每次改动请递增 params_version。
 # v0.2：按《Kimi-半自动标注种子规则_v0_2.xlsx》对齐层名、阈值与穿越规则。
-params_version: "0.4.15"
-rule_version: "v0.6.23"
+params_version: "0.4.18"
+rule_version: "v0.6.27"
 
 pull_direction: [0, 0, 1]
 
@@ -68,6 +68,8 @@ features:
     narrow_continuation_width_radius_ratio: 0.25  # 窄条带轴向宽度 / 槽半径上限
     low_transition_area_ratio: 1.0  # 低位过渡碎面面积 / 当前主面面积上限
     low_transition_z_drop_radius_ratio: 0.5  # 低位过渡面重心相对槽顶的最小下降 / 槽半径
+    low_transition_parent_area_ratio: 5.0  # 第二层补收面积 / 直接父附属面面积上限
+    low_transition_end_side_nz: 0.30  # 低位过渡面末端侧面判据：|nz| ≤ 此值视为侧壁
     not_included_max_hops: 2          # 未纳入面原因搜索的拓扑层数
     not_included_near_distance: 5.0   # 包围盒距离小于此值的未纳入面记为 UNREACHED
     not_included_detail_limit: 200    # 未纳入明细最多返回多少条
@@ -92,7 +94,11 @@ features:
     product_area_ratio: 4.0    # 胶位面面积 / 相邻水口参考面面积的下限
     side_edge_zone_ratio: 0.25 # 轴向共边靠近水口截面两侧的范围，各占水口宽度的比例
     side_margin_ratio: 0.5     # 左右各外扩种子宽度的比例；总横向宽度 = 种子宽度 2 倍
-    runner_axis_tolerance_deg: 20.0  # 水口方向与流道轴线允许夹角；侧向水口不登记
+    runner_axis_tolerance_deg: 45.0  # 水口方向与流道轴线允许夹角；侧向水口不登记
+    bottom_gate_z_radius_ratio: 0.25  # 共享边最低 Z 距流道底部不超过此比例×半径，视为底部水口
+    bottom_gate_relax_size: true  # 底部水口放开种子/通道面积和宽深限制
+    bottom_gate_skip_axis: true   # 底部水口不要求沿流道轴向
+    bottom_gate_top_radius_ratio: 0.25  # 底部水口允许高出流道顶的容差 / 流道半径
     top_z_tolerance_radius_ratio: 0.10  # 与流道最高 Z 的持平判定容差 / 流道半径
     max_width: null            # 可选的截面宽度上限
     max_depth: null            # 可选的截面深度上限

@@ -123,17 +123,54 @@ def _topo_faces(model: Model, shape) -> dict[int, object]:
     if indexes.Size() != len(ids):
         raise ValueError("BREP 面数与缓存模型不一致")
 
-    topo = {fid: TopoDS.Face(indexes.FindKey(i))
-            for i, fid in enumerate(ids, 1)}
+    def signature(centroid, area):
+        return (round(float(centroid[0]), 4), round(float(centroid[1]), 4),
+                round(float(centroid[2]), 4), round(float(area), 4))
 
-    # BREP 通常保持面顺序；抽查质心，顺序不对时回退到 STEP。
-    for fid in (ids[0], ids[len(ids) // 2], ids[-1]):
+    positions = {fid: i for i, fid in enumerate(ids)}
+    centroids = np.asarray([model.faces[fid].centroid for fid in ids], dtype=float)
+    areas = np.asarray([model.faces[fid].area for fid in ids], dtype=float)
+    cached = {}
+    for fid in ids:
+        cached.setdefault(signature(model.faces[fid].centroid, model.faces[fid].area), []).append(fid)
+
+    topo: dict[int, object] = {}
+    used: set[int] = set()
+    unmatched = []
+    for index in range(1, indexes.Size() + 1):
+        brep_face = TopoDS.Face(indexes.FindKey(index))
         props = GProp_GProps()
-        BRepGProp.SurfaceProperties_s(topo[fid], props)
+        BRepGProp.SurfaceProperties_s(brep_face, props)
         centre = props.CentreOfMass()
         point = np.array([centre.X(), centre.Y(), centre.Z()], dtype=float)
-        if float(np.linalg.norm(point - model.faces[fid].centroid)) > 1.0:
-            raise ValueError("BREP 面顺序与缓存模型不一致")
+        area = float(props.Mass())
+        candidates = [fid for fid in cached.get(signature(point, area), ()) if fid not in used]
+        if not candidates:
+            unmatched.append((brep_face, point, area))
+            continue
+        fid = min(candidates, key=lambda item: float(
+            np.linalg.norm(centroids[positions[item]] - point)))
+        topo[fid] = brep_face
+        used.add(fid)
+
+    if unmatched:
+        available = [fid for fid in ids if fid not in used]
+        for brep_face, point, area in unmatched:
+            if not available:
+                raise ValueError("BREP 面无法匹配缓存模型")
+            distances = np.asarray([np.linalg.norm(centroids[positions[fid]] - point)
+                                    for fid in available])
+            nearest = int(np.argmin(distances))
+            fid = available[nearest]
+            if (float(distances[nearest]) > 1.0
+                    or abs(float(areas[positions[fid]]) - area) > max(0.01, area * 0.01)):
+                raise ValueError("BREP 面无法匹配缓存模型")
+            topo[fid] = brep_face
+            used.add(fid)
+            available.pop(nearest)
+
+    if len(topo) != len(ids):
+        raise ValueError("BREP 面匹配不完整")
     return topo
 
 
@@ -151,6 +188,8 @@ def _read_disk(path: Path) -> Model | None:
         model.topo_faces = _topo_faces(model, shape)
         return model
     except Exception:
+        if os.environ.get("SEMIFACE_CACHE_DEBUG"):
+            raise
         try:
             path.unlink(missing_ok=True)
         except OSError:

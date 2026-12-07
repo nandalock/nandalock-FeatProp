@@ -1,4 +1,4 @@
-# featprop · 半自动标注特征传播引擎 v0.1
+# semiface · 半自动面标注引擎 v0.1
 
 机器只做两件事：**传播**（点一个种子面，按几何规则把整个特征长出来）和**测量**（自动填属性卡）。
 特征类型由人判断。前端方案 B：PowerCAM（C#）在 PowerMill 里点选面，再调用本服务。
@@ -6,29 +6,30 @@
 ## 目录
 
 ```
-featprop/
+semiface/
   params.yaml     参数字典（所有阈值，带版本号）
   geometry.py     L0 预处理：STEP→面属性、带边类型的邻接图（凹/凸/相切）、同轴组
-  grow.py         按代价从低到高生长（瓶颈代价）：调阈值不用重新生长；挂起面按片分组；已标注面作屏障
-  features.py     各特征规则包（种子归一化＋吸收/穿越/停止代价）、坡度四类自动、刻字簇、类型推荐
+  grow.py         按规则动作扩散（in/pass/reject/stop）：不用数值代价；已标注面作屏障
+  features.py     各特征规则包（种子归一化＋吸收/穿越/拒绝/停止动作）、坡度四类自动、刻字簇、类型推荐
   measure.py      属性卡自动测量＋结构完整性质量门
-  session.py      草稿／隐式确认／Tab／±阈值／收挂起片／查找相似／补集／埋点／覆盖率／导出
+  session.py      草稿／隐式确认／改类型／逐面加减／查找相似／补集／埋点／覆盖率／导出
   service.py      HTTP 接口（FastAPI）
 tests/
-  make_parts.py   生成测试件（孔、镶件位、圆角坑、锥坑、行位槽、虎口、被孔切断的流道、刻字）
-  test_engine.py  种子不变性＋各特征生长与测量
-  test_service.py 模拟 PowerCAM 一轮标注
+  legacy/         原有测试、测试件和生成脚本
+  battery_box/    电池盒 STEP 颜色分类基准与 XLSX 导出
 ```
 
 ## 安装与运行
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q tests                                 # 16 项测试
-uvicorn featprop.service:app --host 127.0.0.1 --port 8765
+python -m pytest -q tests                                 # 自动化测试
+uvicorn semiface.service:app --host 127.0.0.1 --port 8765
 ```
 
 几何内核为 OCP（cadquery-ocp，OpenCascade 7.8+）。
+
+几何准备结果按 STEP、几何参数和几何代码版本缓存。服务进程内直接复用内存缓存；进程重启后从磁盘缓存恢复，默认目录 `%LOCALAPPDATA%\SemiFace\geometry_cache`，可用环境变量 `SEMIFACE_GEOMETRY_CACHE` 指定。只改水口、流道等规则参数不会使几何缓存失效。
 
 ## 面编号
 
@@ -41,14 +42,11 @@ uvicorn featprop.service:app --host 127.0.0.1 --port 8765
 | 方法 | 路径 | 用途 | 对应操作 |
 |---|---|---|---|
 | POST | `/models/load` `{path, operator}` | 加载 STEP，返回模型号、坡度四类自动结果、刻字簇 | 打开模具 |
+| POST | `/models/{id}/reset` | 丢弃选面和记录，复用几何，返回新的空白会话号 | 重新选面 |
 | GET | `/models/{id}/faces` | 面表（类型、面积、质心、采样点、坡度类、标签） | 面号对照 |
 | GET | `/models/{id}/preview?seed_face=` | 只预览、不改草稿 | 选中未确认时 |
 | POST | `/models/{id}/grow` `{seed_face, feature_type?}` | 点击种子：先隐式确认上一个草稿，再按 Top-1 推荐生长 | 左键 |
 | POST | `/models/{id}/draft/type` `{feature_type}` | 改类型 | 数字键 1/2/3 |
-| POST | `/models/{id}/draft/alternative` | 切换候选解 | Tab |
-| POST | `/models/{id}/draft/step` `{direction:±1}` | 逐档调阈值（只停在结果会变化的档位） | +/- |
-| POST | `/models/{id}/draft/threshold` `{tau}` | 直接设阈值（不计点击） | 预留给滑条 |
-| POST | `/models/{id}/draft/include_patch` `{index}` | 收一整片挂起面 | 点灰色片 |
 | POST | `/models/{id}/draft/edit` `{add, remove}` | 逐面加减（兜底） | Ctrl/Alt＋单击 |
 | POST | `/models/{id}/draft/confirm` / `discard` | 显式确认 / 放弃 | Enter / Esc |
 | POST | `/models/{id}/similar` | 查找相似，默认全选 | F |
@@ -58,8 +56,8 @@ uvicorn featprop.service:app --host 127.0.0.1 --port 8765
 | GET | `/models/{id}/records` / `coverage` / `click_report` | 记录 / 覆盖率 / 按类型的点击报表 | 仪表盘 |
 | POST | `/models/{id}/export` `{path?}` | 导出：层（层名=特征名）、颜色、记录、坡度、埋点 | 落层 |
 
-草稿返回字段：`faces`、`passed_faces`（穿越但不计入，如流道跨过的孔）、`pending_patches`、
-`attributes`、`gate_errors`、`recommended`、`tau`、`presets`、`click_count`、`color`。
+草稿返回字段：`faces`、`passed_faces`（穿越但不计入，如流道跨过的孔）、
+`attributes`、`gate_errors`、`recommended`、`click_count`、`color`。
 质量门不通过时，`confirm` 或下一次 `grow` 返回 `status: "blocked"`，草稿保留。
 
 ## PowerCAM 侧调用示意（C#）
@@ -68,7 +66,7 @@ uvicorn featprop.service:app --host 127.0.0.1 --port 8765
 var http = new HttpClient { BaseAddress = new Uri("http://127.0.0.1:8765") };
 var body = new StringContent("{\"seed_face\":" + faceId + "}", Encoding.UTF8, "application/json");
 var json = await (await http.PostAsync($"/models/{modelId}/grow", body)).Content.ReadAsStringAsync();
-// 解析 faces → 在 PowerMill 中高亮；pending_patches → 灰显；attributes → 属性卡
+// 解析 faces → 在 PowerMill 中高亮；attributes → 属性卡
 ```
 
 ## 已在测试件上验证

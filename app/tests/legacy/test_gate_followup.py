@@ -50,10 +50,6 @@ def _runner_face(m):
                 and abs(f.axis_dir[0]) > 0.99 and abs(f.radius - 3) < 1e-6)
 
 
-def _gate_followup(view):
-    return next(x for x in view["followups"] if x["feature_type"] == "水口")
-
-
 def _glue_followup(view):
     return next(x for x in view["followups"] if x["feature_type"] == "胶位面")
 
@@ -63,19 +59,22 @@ def test_closed_taper_has_no_gate_followup(params):
     v = s.grow(_runner_face(s.m).id, "流道")
     assert v["faces"]
     assert not v["followups"]
+    assert s.confirm()["status"] == "saved"
+    assert not s.get_followups()
 
 
 def test_runner_detects_gate_followup(params, gate_step):
     s = Session.open(str(gate_step), params)
     v = s.grow(_runner_face(s.m).id, "流道")
-    gate = _gate_followup(v)
+    gate = next(x for x in v["followups"] if x["feature_type"] == "水口")
     assert gate["gate_kind"] == "cone"
     assert gate["source_runner"] in v["faces"]
     assert gate["seed_face"] not in v["faces"]
     assert gate["outlet_faces"]
     assert v["pending_followups"] == []
 
-    assert s.confirm()["status"] == "saved"
+    saved = s.confirm()
+    assert saved["status"] == "saved"
     assert any(x["feature_type"] == "水口" and x["seed_face"] == gate["seed_face"]
                for x in s.get_followups())
 
@@ -217,8 +216,10 @@ def test_followup_http_endpoints(gate_step):
     faces = c.get(f"/models/{mid}/faces").json()
     runner = next(f["face"] for f in faces if f["type"] == "cylinder")
     v = c.post(f"/models/{mid}/grow", json={"seed_face": runner, "feature_type": "流道"}).json()
-    assert v["followups"]
-    assert c.post(f"/models/{mid}/draft/confirm").json()["status"] == "saved"
+    assert any(x["feature_type"] == "水口" for x in v["followups"])
+    confirmed = c.post(f"/models/{mid}/draft/confirm").json()
+    assert confirmed["status"] == "saved"
+    assert any(x["feature_type"] == "水口" for x in confirmed["pending_followups"])
     q = c.get(f"/models/{mid}/followups").json()
     assert any(x["feature_type"] == "水口" for x in q)
     gv = c.post(f"/models/{mid}/followups/0/grow").json()
