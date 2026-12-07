@@ -1,0 +1,160 @@
+# 半自动标注 · 特征传播参数字典
+# 单位：mm / 度。拔模方向默认 +Z。
+# 所有阈值改这里，不改代码；每次改动请递增 params_version。
+# v0.2：按《Kimi-半自动标注种子规则_v0_2.xlsx》对齐层名、阈值与穿越规则。
+params_version: "0.4.15"
+rule_version: "v0.6.23"
+
+pull_direction: [0, 0, 1]
+
+# ---------- 几何预处理 ----------
+geometry:
+  sew_tolerance: 0.01          # 缝合容差：PowerMill/Autodesk 导出的独立曲面先缝合再建邻接；0 = 不缝合
+  mesh_deflection: 0.05        # 网格弦高（用于投影面积、内切圆、包围盒）
+  uv_samples: 7                # 每个面 UV 采样网格 n×n（法向/坡度统计）
+  edge_samples: 3              # 每条边采样点数（二面角判定）
+  tangent_tol_deg: 3.0         # 两侧法向夹角 < 此值视为相切边
+  coaxial_angle_tol_deg: 0.5   # 同轴判定：轴向夹角；配合位同面判定也用此角
+  coaxial_dist_tol: 0.01       # 同轴判定：轴线间距
+  fillet_max_radius: 5.0       # 半径不超过此值、且有 ≥2 条相切边的圆柱/圆环面视为圆角
+  up_facing_nz: 0.7            # 法向 Z 分量 ≥ 此值视为“朝上面”
+  down_facing_nz: -0.01        # 法向 Z 分量 < 此值视为“朝下面”（背面/倒扣）
+  outer_wall_tol: 0.01         # 面贴合零件包围盒侧面的容差（判定模具外壁）
+  shell_distance_tol: 0.01    # 共面偏差、同一回转面的轴距/半径差
+  shell_angle_tol_deg: 0.5    # 共面法向、同一回转面的轴向角差
+  shell_wall_min_angle_deg: 60.0  # 围壁相对拔模方向法平面的最小倾角
+
+# ---------- 坡度四类（用户确认：面与 Z 轴夹角） ----------
+# 面与 Z 轴夹角 = 90° − 法向与 Z 轴夹角。垂直面≈0°，水平面≈90°。
+# v0.2 区间：垂直 [0°, 0.1°)、陡峭 [0.1°, 20°)、浅滩 [20°, 89°)、平坦 [89°, 90°]。
+# 左闭右开；恰好落在边界的角度归入右侧区间。
+slope:
+  vertical_max: 0.1
+  steep_max: 20.0
+  shallow_max: 89.0
+  chamfer_max_width: 3.0       # 倒角/过渡面最大宽度（面积/最长边）；不限曲面类型（v0.2）
+
+# ---------- 各特征规则包 ----------
+features:
+  孔:
+    max_radius: 30.0
+    min_group_wrap_deg: 300    # 单圆柱包角或连续圆柱组在同一截面的覆盖角
+    radius_tol: 0.05
+  坑位:
+    tool_diameter: 3.0         # 用户确认：Ø3 刀能否接触底面
+    ratio_tol: 0.05            # 开口/底部面积比 > 1+ratio_tol 视为“>1”
+    vertical_wall_tol_deg: 0.5 # 围壁与 Z 轴夹角 ≤ 此值视为垂直
+    floor_band_ratio: 0.3      # 底面识别：zmax ≤ 区域 zmin + 深度×此比例
+  镶件位: {}
+  行位槽:
+    min_aspect: 2.5            # 长宽比 ≥ 此值推荐为行位槽
+  虎口:
+    side_wall_angle_to_horizontal: [70.0, 90.0]   # 侧壁与水平面夹角范围
+    large_flat_area_ratio: 0.08  # 面积 ≥ 全模×此比例的平面不作台顶/凹虎口底面（防止把分型面当底面）
+  流道:
+    radius_range: [0.5, 10.0]
+    wrap_range_deg: [110.0, 250.0]
+    axis_horizontal_max_nz: 0.26   # 轴线 |Z 分量| ≤ 此值视为沿 XY 延伸
+    profile_support_fraction: 0.5 # 敞口样条槽有槽唇支持的圆弧截面比例
+    seed_min_wrap_deg: 30.0       # 工程师点选的种子允许的最小圆弧包角
+    seed_profile_support_fraction: 0.25  # 种子局部截面支持比例
+    seed_min_lips: 1              # 种子至少确认的槽唇数；延续段仍要求两侧
+    junction_axis_gap_radius_ratio: 0.15  # 裁剪接头两槽轴间距 / 较小的槽半径
+    junction_group_max_faces: 8       # 跨过渡面找支路时一组接头候选面的上限
+    junction_max_path_radius: 15.0    # 跨过渡面搜索的最大路径长度 / 槽半径
+    junction_wrap_tolerance_deg: 45.0 # 接头两段槽的包角差上限
+    junction_bridge_axis_gap_radius_ratio: 0.30  # 跨过渡面接头两槽轴间距 / 较小的槽半径
+    narrow_continuation_area_ratio: 0.10  # 窄条带面积 / 当前主面面积上限
+    narrow_continuation_width_radius_ratio: 0.25  # 窄条带轴向宽度 / 槽半径上限
+    low_transition_area_ratio: 1.0  # 低位过渡碎面面积 / 当前主面面积上限
+    low_transition_z_drop_radius_ratio: 0.5  # 低位过渡面重心相对槽顶的最小下降 / 槽半径
+    not_included_max_hops: 2          # 未纳入面原因搜索的拓扑层数
+    not_included_near_distance: 5.0   # 包围盒距离小于此值的未纳入面记为 UNREACHED
+    not_included_detail_limit: 200    # 未纳入明细最多返回多少条
+    low_level_overrides_gate: true    # 低位面扩散优先于水口候选种子
+    low_level_use_main_stops: false   # 低位面扩散是否沿用主扩散的停止面
+    low_level_plane_stop_at_cylinder_top: true  # 平面高度等于相邻凹圆柱最高点时停止且不纳入
+    low_level_terminal_at_ceiling: true  # 非平面顶边过渡面收为 low_level 后停止继续
+    seam_longitudinal_deg: 20.0       # 共边与槽轴夹角小于此值视为纵向剖分
+    seam_min_arc_deg: 30.0            # 接缝局部截面至少覆盖的圆弧角
+    seam_open_nz: 0.20                # 接缝截面缺口朝上判据
+    seam_bottom_tolerance_radius_ratio: 1.20  # 接缝槽底允许偏差 / 槽半径
+    seam_bend_tolerance_deg: 45.0     # 接缝前后槽底切向允许转角
+    attachment_lip_radius_ratio: 0.25  # 槽壁过渡面允许超出槽半径的唇口比例
+    attachment_inside_fraction: 0.80  # 槽壁过渡面截线落在主槽圆弧内的最小比例
+    end_cap_arc_tolerance_ratio: 0.10  # 圆头端面共享边与槽口弧长的相对容差
+    end_cap_large_plane_tolerance_factor: 1.5  # 端面外侧为分型面/大平面时的弧长容差倍数
+    end_cap_sphere_radius_ratio: 1.10  # 圆头端面点到端部圆心的最大距离 / 槽半径
+    trapezoid_plane_max_area: 400.0  # 梯形流道的平面壁/底面积上限
+    hole_to_runner_radius_ratio: [0.5, 2.0]  # 孔半径 / 进入孔的流道段半径
+    passable: [孔]                   # 已标为孔的面仍须满足跨孔几何条件
+  水口:
+    product_area_ratio: 4.0    # 胶位面面积 / 相邻水口参考面面积的下限
+    side_edge_zone_ratio: 0.25 # 轴向共边靠近水口截面两侧的范围，各占水口宽度的比例
+    side_margin_ratio: 0.5     # 左右各外扩种子宽度的比例；总横向宽度 = 种子宽度 2 倍
+    runner_axis_tolerance_deg: 20.0  # 水口方向与流道轴线允许夹角；侧向水口不登记
+    top_z_tolerance_radius_ratio: 0.10  # 与流道最高 Z 的持平判定容差 / 流道半径
+    max_width: null            # 可选的截面宽度上限
+    max_depth: null            # 可选的截面深度上限
+    max_width_radius_ratio: 2.0  # 水口截面宽度 / 流道半径上限
+    max_depth_radius_ratio: 2.0  # 水口截面深度 / 流道半径上限
+    max_seed_area_section_ratio: 2.0  # 水口种子面积 / 流道截面积上限
+    max_gate_face_area_section_ratio: 2.0  # 水口通道面面积 / 流道截面积上限
+    max_gate_face_width_radius_ratio: 2.0  # 水口通道面宽度 / 流道半径上限
+    max_gate_face_depth_radius_ratio: 2.0  # 水口通道面深度 / 流道半径上限
+    max_outlet_plane_section_ratio: 10.0  # 出口平面面积 / 流道截面积上限
+  刻字:
+    depth_range: [0.03, 1.0]   # 用户确认：刻字高度 < 1mm
+    face_max_area: 25.0        # 刻字小面面积上限
+    face_max_dim: 8.0          # 刻字小面最大尺寸
+    merge_gap: 5.0             # 字符簇间 XY 间距 ≤ 此值合并为同一刻字特征
+  胶位面:
+    large_flat_area_ratio: 0.08   # 面积 ≥ 全模面积×此比例的水平平面，视为疑似分型面，停止
+    max_bend_deg: 90.0            # 相邻面二面角超过此值即停止
+    passable: [孔, 刻字]          # 可穿越（跨过但不计入）的已标注特征
+    hole_max_radius: 8.0          # 未标注的小孔也可穿越
+  碰穿面: {}                        # 无阈值；岛状补集，靠质量门检查外围是否全为胶位面/孔
+  枕位面:
+    main_parting_area_ratio: 0.08  # 主分型大平面阈值（与虎口同值）
+  排气口:
+    depth_range: null          # 待定：排气槽深度范围，按厂内标准填写
+    relief_depth_range: null   # 待定：泄气段深度范围，按厂内标准填写
+    parallel_tol_deg: 5.0      # 曲面排气口槽底与分型面平行容差
+  避空面:
+    offset_range: null         # 待定：相对接触面下沉量范围，按厂内标准填写
+    normal_tol_deg: 5.0        # 同组法向容差
+  配合位:
+    coplanar_tol: 0.01         # 同平面/同轴偏移容差
+    parallel_offset_max: 0.05  # 平行偏移面上限
+  分型面:
+    min_up_nz: 0.05
+    max_bend_deg: 90.0          # 相邻面二面角超过此值即停止
+
+# 一面多标签时的主标签优先级（靠前优先）
+# 待实现的 7 类已插入流道之后、分型面之前（v0.2）。
+label_priority: [胶位面, 孔, 刻字, 流道, 虎口, 行位槽, 镶件位, 坑位, 水口, 碰穿面, 枕位面, 平面排气口, 曲面排气口, 避空面, 配合位, 分型面]
+
+# 层名 = 特征名。颜色取自用户提供的图例；图例中没有的特征留空，由 PowerCAM 侧填写。
+# 注：另一批十副模具中胶位面颜色为 255/128/255，与图例不同，请确认后修改。
+layer_colors:
+  平坦面: [0, 102, 0]
+  浅滩面: [255, 242, 131]
+  垂直面: [204, 204, 204]
+  陡峭面: [255, 255, 0]
+  倒角: null                  # 图例无；作为浅滩面的属性
+  胶位面: [102, 102, 204]
+  行位槽: [177, 177, 177]
+  分型面: [255, 153, 0]
+  虎口: [0, 153, 255]
+  流道: [221, 218, 201]
+  水口: [255, 242, 131]       # 与浅滩面同色；圆形水口图例为 0/255/255，导出按层色
+  碰穿面: [204, 51, 51]
+  枕位面: [0, 255, 0]
+  平面排气口: [255, 0, 255]
+  曲面排气口: [255, 0, 255]
+  避空面: [204, 204, 204]     # 与垂直面同色
+  配合位: null                # 图例无
+  孔: null
+  坑位: null
+  镶件位: null
+  刻字: null

@@ -1,0 +1,394 @@
+"""自动测量（属性卡）与结构完整性质量门。"""
+from __future__ import annotations
+
+import numpy as np
+import shapely
+from shapely.geometry import Polygon
+from shapely.ops import polylabel, unary_union
+
+from .features import (GateRule, POCKET_TYPES, gate_section, hole_like,
+                       runner_body, up, wall_angle_to_horizontal)
+from .patches import CONTINUOUS, WALL_RING
+from .runner_groove import runner_attachments
+
+
+def _r(x, n=3):
+    return None if x is None else round(float(x), n)
+
+
+def xy_union(m, faces):
+    polys = []
+    for fid in faces:
+        for t in m.faces[fid].tris:
+            p = Polygon(t[:, :2])
+            if p.area > 1e-9:
+                polys.append(p)
+    return unary_union(polys) if polys else Polygon()
+
+
+def _largest(geom):
+    if geom.is_empty:
+        return geom
+    if geom.geom_type == "MultiPolygon":
+        return max(geom.geoms, key=lambda g: g.area)
+    return geom
+
+
+def _axis_name(d):
+    for name, v in (("X", (1, 0, 0)), ("Y", (0, 1, 0)), ("Z", (0, 0, 1))):
+        if abs(abs(float(np.dot(d, v))) - 1) < 1e-3:
+            return name
+    return [_r(x, 4) for x in d]
+
+
+def common(m, faces):
+    pts = np.array([[m.faces[f].bbox_min, m.faces[f].bbox_max] for f in faces]).reshape(-1, 3)
+    return {"face_count": len(faces), "area": _r(sum(m.faces[f].area for f in faces)),
+            "bbox_min": [_r(x) for x in pts.min(0)], "bbox_max": [_r(x) for x in pts.max(0)]}
+
+
+def measure(m, ftype, result, faces, params) -> dict:
+    if not faces:
+        return {}
+    a = common(m, faces)
+    reasons = {f: result.reason.get(f, "") for f in faces}
+    if ftype == "孔":
+        a.update(_hole(m, result, faces, reasons))
+    elif ftype in POCKET_TYPES:
+        a.update(_pocket(m, faces, params))
+    elif ftype == "虎口":
+        a.update(_tiger(m, faces, params, result.ctx))
+    elif ftype == "流道":
+        a.update(_runner(m, result, faces, params))
+    elif ftype == "刻字":
+        a.update(_text(m, faces))
+    elif ftype == "水口":
+        a.update(_gate(m, result, faces, params))
+    elif ftype == "碰穿面":
+        a.update(_penetration(m, result, faces))
+    elif ftype == "枕位面":
+        a.update(_pillow(m, result, faces))
+    elif ftype in ("平面排气口", "曲面排气口"):
+        a.update(_vent(m, result, faces, params))
+    elif ftype == "避空面":
+        a.update(_clearance(m, result, faces, params))
+    elif ftype == "配合位":
+        a.update(_mating(m, faces))
+    elif ftype == "分型面":
+        a.update(_parting(m, result, faces))
+    else:
+        zs = [m.faces[f].zmin for f in faces] + [m.faces[f].zmax for f in faces]
+        a.update({"z_range": [_r(min(zs)), _r(max(zs))]})
+    return a
+
+
+def _hole(m, result, faces, reasons):
+    ctx = result.ctx
+    if "polygonal_ring" in ctx:
+        ring = ctx["polygonal_ring"]
+        opening = next(rim for rim in reversed(ring.boundaries) if not rim.cap_faces)
+        through = all(not rim.cap_faces for rim in ring.boundaries)
+        return {"section": "多边形", "diameter": None, "opening_area": _r(opening.projected_area),
+                "depth": _r(ring.length), "through": through, "wall_ring_id": ring.id,
+                "wall_complete": set(ring.faces) <= set(faces),
+                "bottom_complete": ctx["polygonal_bottom"] <= set(faces),
+                "axis_direction": _axis_name(ring.direction), "entry_point": [_r(x) for x in opening.centroid]}
+    d, loc = ctx["axis_dir"], ctx["axis_loc"]
+    core = [f for f in faces if reasons[f] in ("SEED", "COAXIAL_GROUP", "DRILL_TIP", "HOLE_BOTTOM")]
+    pts = np.vstack([m.faces[f].tris.reshape(-1, 3) for f in core])
+    t = (pts - loc) @ d
+    blind = any(reasons[f] in ("HOLE_BOTTOM", "DRILL_TIP") for f in faces)
+    # 孔口：盲孔取远离孔底的一端；通孔取 +Z 方向更高的一端
+    if blind:
+        bot = np.vstack([m.faces[f].tris.reshape(-1, 3) for f in faces if reasons[f] in ("HOLE_BOTTOM", "DRILL_TIP")])
+        tb = float(np.mean((bot - loc) @ d))
+        entry_t = t.max() if abs(t.max() - tb) > abs(t.min() - tb) else t.min()
+    else:
+        entry_t = t.max() if d[2] >= 0 else t.min()
+    entry = loc + d * entry_t
+    return {"diameter": _r(2 * ctx["core_r"]), "depth": _r(t.max() - t.min()), "through": not blind,
+            "axis_direction": _axis_name(d), "entry_point": [_r(x) for x in entry],
+            "has_counterbore": any(reasons[f] in ("COUNTERBORE", "COUNTERBORE_STEP") for f in faces),
+            "has_countersink": any(reasons[f] == "COUNTERSINK" for f in faces),
+            "drill_tip": any(reasons[f] == "DRILL_TIP" for f in faces)}
+
+
+def _pocket(m, faces, params):
+    pp = params["features"]["坑位"]
+    zmin = min(m.faces[f].zmin for f in faces)
+    zmax = max(m.faces[f].zmax for f in faces)
+    depth = zmax - zmin
+    band = zmin + pp["floor_band_ratio"] * max(depth, 1e-6)
+    floors = [f for f in faces if up(m.faces[f], params) and not m.faces[f].fillet and m.faces[f].zmax <= band]
+    fillets = [f for f in faces if m.faces[f].fillet]
+    walls = [f for f in faces if f not in floors and f not in fillets]
+    floor_xy = xy_union(m, floors)
+    open_xy = xy_union(m, faces)
+    fl = _largest(floor_xy)
+    insc = 0.0
+    if not fl.is_empty and fl.area > 1e-6:
+        c = polylabel(fl, tolerance=0.01)
+        insc = 2 * fl.exterior.distance(c) if not fl.interiors else 2 * fl.boundary.distance(c)
+    floor_flat = bool(floors) and all(m.faces[f].stype == "plane" and m.faces[f].nz > 0.9998 for f in floors)
+    vt = pp["vertical_wall_tol_deg"]
+    all_vertical = bool(walls) and all(float(np.mean(m.faces[f].slope_alpha)) <= vt for f in walls)
+    wall_set = set(walls)
+    closed_wall = (any((m.faces[f].wrap_deg or 0) >= 300 for f in walls)
+                   or any(set(s.faces) <= wall_set for f in walls for s in m.shells_for(f, WALL_RING)))
+    ratio = open_xy.area / floor_xy.area if floor_xy.area > 1e-9 else None
+    rect = shapely.minimum_rotated_rectangle(open_xy) if not open_xy.is_empty else None
+    length = width = None
+    if rect is not None and rect.geom_type == "Polygon":
+        xy = np.array(rect.exterior.coords)[:4]
+        s = sorted([np.linalg.norm(xy[1] - xy[0]), np.linalg.norm(xy[2] - xy[1])])
+        width, length = s
+    # 用户确认的坑位判定顺序
+    if all_vertical:
+        pit, why = False, "围壁全垂直 → 不是坑位"
+    elif not floor_flat:
+        pit, why = True, "底部不平 → 坑位"
+    elif insc < pp["tool_diameter"]:
+        pit, why = True, f"Ø{pp['tool_diameter']:g} 刀够不到底 → 坑位"
+    elif ratio is not None and ratio > 1 + pp["ratio_tol"]:
+        pit, why = True, "开口/底部面积比 > 1 → 坑位"
+    else:
+        pit, why = False, "未满足坑位条件"
+    aspect = (length / width) if width and width > 1e-6 else None
+    if pit:
+        rec = "坑位"
+    elif aspect is not None and aspect >= params["features"]["行位槽"]["min_aspect"]:
+        rec = "行位槽"
+    else:
+        rec = "镶件位"
+    neighbors_outer = any(m.faces[n].outer_wall for f in faces for n in m.neighbors(f))
+    return {"depth": _r(depth), "floor_faces": floors, "wall_faces": walls, "fillet_faces": fillets,
+            "wall_count": len(walls), "closed_wall": closed_wall, "floor_flat": floor_flat,
+            "all_walls_vertical": all_vertical, "floor_area_xy": _r(floor_xy.area), "opening_area_xy": _r(open_xy.area),
+            "opening_floor_ratio": _r(ratio), "floor_max_inscribed_diameter": _r(insc),
+            "length": _r(length), "width": _r(width), "aspect": _r(aspect),
+            "open_to_outer": neighbors_outer, "is_pit": pit, "pit_reason": why, "suggested_type": rec}
+
+
+def _tiger(m, faces, params, ctx):
+    tops = [f for f in faces if up(m.faces[f], params) and not m.faces[f].fillet]
+    walls = [f for f in faces if f not in tops and not m.faces[f].fillet]
+    angs = [wall_angle_to_horizontal(m.faces[f]) for f in walls]
+    wall_set = set(walls)
+    rings = sorted({s.id for f in walls for s in m.shells_for(f, WALL_RING) if set(s.faces) <= wall_set})
+    zs = [m.faces[f].zmin for f in faces]
+    top_z = max(m.faces[f].zmax for f in tops) if tops else None
+    return {"male": not ctx.get("female", False), "top_faces": tops, "wall_faces": walls, "wall_count": len(walls),
+            "wall_ring_ids": rings,
+            "height": _r((top_z - min(zs)) if top_z is not None else None),
+            "side_wall_angle_min": _r(min(angs) if angs else None), "side_wall_angle_max": _r(max(angs) if angs else None),
+            "top_area": _r(sum(m.faces[f].area for f in tops))}
+
+
+def _runner(m, result, faces, params):
+    recovered = result.ctx.get("open_shell_groove")
+    attached = sorted(runner_attachments(result))
+    attachment_attrs = {"attached_faces": attached, "attached_face_count": len(attached),
+                        "attached_area": _r(sum(m.faces[f].area for f in attached))}
+    if recovered is not None:
+        rf = sorted(recovered["faces"].intersection(faces))
+        bridged = [f for f in result.passed() if f not in attached]
+        length = 0.0
+        for segment in recovered["segments"]:
+            spans = []
+            for fid in segment["faces"].intersection(faces):
+                face = m.faces[fid]
+                points = face.tris.reshape(-1, 3) if len(face.tris) else face.samples
+                axis_coords = points @ segment["axis"]
+                spans.append((float(axis_coords.min()), float(axis_coords.max())))
+            end = -float("inf")
+            for lo, hi in sorted(spans):
+                length += max(0.0, hi - max(lo, end))
+                end = max(end, hi)
+        return {"radius": _r(result.ctx["radius"]), "section": "圆形/半圆", "runner_faces": rf,
+                "length_approx": _r(length), "bridged_holes": bridged,
+                "end_or_trapezoid_faces": [], **attachment_attrs,
+                "seed_only": bool(result.ctx.get("seed_only")) and len(faces) <= 1}
+
+    rf = [f for f in faces if runner_body(m.faces[f], params)]
+    if result.ctx.get("seed_only") and not rf:
+        # A trusted seed may be a spline face that runner_body() cannot classify.
+        rf = list(faces)
+    length = 0.0
+    remaining = set(rf)
+    for f in rf:
+        if f not in remaining:
+            continue
+        F = m.faces[f]
+        if F.stype == "cylinder" and len(F.tris):
+            # Fragments that overlap along the axis represent one channel length.
+            section = m.shell_component(f, CONTINUOUS, lambda n: n in remaining)
+            remaining.difference_update(section)
+            points = np.concatenate([m.faces[n].tris.reshape(-1, 3) for n in section])
+            t = points @ F.axis_dir
+            length += float(t.max() - t.min())
+    planes = [f for f in faces if m.faces[f].stype == "plane"]
+    return {"radius": _r(result.ctx.get("radius")), "section": "圆形/半圆" if rf else "梯形",
+            "runner_faces": rf, "length_approx": _r(length), "bridged_holes": result.passed(),
+            "end_or_trapezoid_faces": planes, **attachment_attrs,
+            "seed_only": bool(result.ctx.get("seed_only")) and len(faces) <= 1}
+
+
+def _text(m, faces):
+    verts = [m.faces[f] for f in faces if abs(m.faces[f].nz) < 0.05]
+    hors = [m.faces[f] for f in faces if m.faces[f].nz > 0.99]
+    depth = max(v.zmax for v in verts) - min(v.zmin for v in verts) if verts else None
+    floor_z = min(h.zmax for h in hors) if hors else None
+    top_z = max(v.zmax for v in verts) if verts else None
+    return {"depth": _r(depth), "engraved": bool(hors and verts and floor_z < top_z - 1e-6), "stroke_floor_faces": len(hors)}
+
+
+def _boundary(m, faces):
+    fs = set(faces)
+    return sorted({n for f in fs for n in m.neighbors(f)} - fs)
+
+
+def _labels(result):
+    session = (result.ctx or {}).get("session")
+    return session.labels if session is not None else {}
+
+
+def _gate(m, result, faces, params):
+    ctx = result.ctx or {}
+    labels = _labels(result)
+    b = _boundary(m, faces)
+    source_runner = ctx.get("source_runner")
+    runner_faces = ctx["runner_faces"]
+    rule = GateRule(params)
+    outlets = rule.outlets(m, faces, ctx, labels)
+    platforms = rule.end_platforms(m, faces, ctx, labels)
+    seeds = sorted(outlets, key=lambda n: (labels.get(n) != "胶位面", -m.faces[n].area, n))
+    seed = max(faces, key=lambda n: m.faces[n].area)
+    direction = ctx["direction"]
+    w, d = gate_section(m.faces[seed], direction)
+    pts = np.array([[m.faces[f].bbox_min, m.faces[f].bbox_max] for f in faces]).reshape(-1, 3)
+    length = float(np.ptp(pts @ direction))
+    return {"width": _r(max(w, d)), "depth": _r(min(w, d)), "length": _r(length),
+            "source_runner": source_runner,
+            "connects_runner": bool(runner_faces & set(b)),
+            "connects_glue": any(labels.get(n) == "胶位面" for n in outlets),
+            "outlet_faces": seeds, "glue_seeds": seeds,
+            "end_platform_faces": platforms,
+            "product_transition_by_outlet": {n: sorted(outlets[n]) for n in seeds if outlets[n]},
+            "parting_suspect_outlets": []}
+
+
+def _penetration(m, result, faces):
+    labels = _labels(result)
+    b = _boundary(m, faces)
+    zs = [m.faces[f].zmin for f in faces] + [m.faces[f].zmax for f in faces]
+    return {"surrounded_by_glue": bool(b) and all(labels.get(n) in ("胶位面", "孔") for n in b),
+            "boundary_faces": b,
+            "z_range": [_r(min(zs)), _r(max(zs))],
+            "outer_edge": any(m.faces[n].outer_wall for n in b)}
+
+
+def _pillow(m, result, faces):
+    ctx = result.ctx or {}
+    main = ctx.get("main")
+    labels = _labels(result)
+    b = _boundary(m, faces)
+    zs = [m.faces[f].zmin for f in faces] + [m.faces[f].zmax for f in faces]
+    return {"main_parting_face": main.id if main is not None else None,
+            "adjacent_to_glue": any(labels.get(n) == "胶位面" for n in b),
+            "adjacent_to_main_parting": bool(set(b) & ctx.get("main_faces", set())),
+            "height_to_main_parting": _r(main.zmax - min(zs)) if main is not None else None,
+            "boundary_faces": b}
+
+
+def _vent(m, result, faces, params):
+    ctx = result.ctx or {}
+    ref = ctx.get("reference")
+    labels = _labels(result)
+    b = _boundary(m, faces)
+    depth = None
+    if ref is not None:
+        offs = [float(np.dot(m.faces[f].centroid - ref.centroid, ref.normal)) for f in faces]
+        depth = max(0.0, -min(offs))
+    pts = np.array([[m.faces[f].bbox_min, m.faces[f].bbox_max] for f in faces]).reshape(-1, 3)
+    d = pts.max(0) - pts.min(0)
+    dr = params["features"]["排气口"].get("depth_range")
+    return {"depth": _r(depth), "width": _r(min(d[0], d[1])), "length": _r(max(d[0], d[1])),
+            "connects_glue": any(labels.get(n) == "胶位面" for n in b),
+            "vents_outside": any(m.faces[n].outer_wall for n in b),
+            "reference_face": ref.id if ref is not None else None,
+            "depth_in_range": None if (dr is None or depth is None) else (dr[0] <= depth <= dr[1])}
+
+
+def _clearance(m, result, faces, params):
+    ctx = result.ctx or {}
+    n = ctx.get("normal")
+    p = ctx.get("point")
+    offs = [float(np.dot(m.faces[f].centroid - p, n)) for f in faces] if n is not None else []
+    sink = max(0.0, -min(offs)) if offs else None
+    rng = params["features"]["避空面"].get("offset_range")
+    return {"offset": _r(max(offs) - min(offs)) if offs else None,
+            "sink": _r(sink),
+            "offset_in_range": None if (rng is None or sink is None) else (rng[0] <= sink <= rng[1])}
+
+
+def _mating(m, faces):
+    f = m.faces[faces[0]]
+    return {"face_type": f.stype,
+            "diameter": _r(2 * f.radius) if f.radius is not None else None}
+
+
+def _parting(m, result, faces):
+    labels = _labels(result)
+    zs = [m.faces[f].zmin for f in faces] + [m.faces[f].zmax for f in faces]
+    return {"glue_face_count": sum(1 for v in labels.values() if v == "胶位面"),
+            "z_range": [_r(min(zs)), _r(max(zs))]}
+
+
+def quality_gate(m, ftype, attrs) -> list[str]:
+    errs = []
+    if not attrs:
+        return ["特征没有任何面"]
+    if ftype in POCKET_TYPES:
+        if not attrs.get("floor_faces"):
+            errs.append("缺底面")
+        if attrs.get("wall_count", 0) < 3 and not attrs.get("closed_wall"):
+            errs.append(f"围壁不足：需要底面＋≥3 个围壁（当前 {attrs.get('wall_count', 0)} 个）")
+    elif ftype == "虎口":
+        if not attrs.get("top_faces"):
+            errs.append("缺台顶（或底面）")
+        if attrs.get("wall_count", 0) < 3 and not attrs.get("wall_ring_ids"):
+            errs.append(f"侧壁不足：需要顶＋≥3 个壁（当前 {attrs.get('wall_count', 0)} 个）")
+    elif ftype == "孔":
+        if attrs.get("section") == "多边形":
+            if not attrs.get("wall_complete") or not attrs.get("bottom_complete"):
+                errs.append("多边形孔的围壁或孔底不完整")
+        elif not attrs.get("diameter"):
+            errs.append("缺孔壁")
+    elif ftype == "流道":
+        if not attrs.get("runner_faces"):
+            errs.append("没有流道主体面")
+    elif ftype == "水口":
+        if not attrs.get("connects_runner"):
+            errs.append("水口未连接流道（请先标注流道）")
+        if not attrs.get("outlet_faces") and not attrs.get("end_platform_faces"):
+            errs.append("水口没有找到型腔出口或水平终止面")
+    elif ftype == "碰穿面":
+        if not attrs.get("surrounded_by_glue"):
+            errs.append("碰穿面外围必须全部是胶位面或孔")
+    elif ftype == "枕位面":
+        if not attrs.get("adjacent_to_glue"):
+            errs.append("枕位面未邻接胶位面")
+        if not attrs.get("adjacent_to_main_parting"):
+            errs.append("枕位面未邻接主分型面")
+    elif ftype in ("平面排气口", "曲面排气口"):
+        if not attrs.get("connects_glue"):
+            errs.append("排气口未连接胶位面")
+        if attrs.get("depth_in_range") is False:
+            errs.append("排气深度超出范围")
+    elif ftype == "避空面":
+        if attrs.get("offset_in_range") is False:
+            errs.append("避空下沉量超出范围")
+    elif ftype == "分型面":
+        if not attrs.get("glue_face_count"):
+            errs.append("请先标注胶位面")
+    return errs
