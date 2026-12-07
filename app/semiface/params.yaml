@@ -2,8 +2,8 @@
 # 单位：mm / 度。拔模方向默认 +Z。
 # 所有阈值改这里，不改代码；每次改动请递增 params_version。
 # v0.2：按《Kimi-半自动标注种子规则_v0_2.xlsx》对齐层名、阈值与穿越规则。
-params_version: "0.4.18"
-rule_version: "v0.6.27"
+params_version: "0.4.19"
+rule_version: "v0.6.28"
 
 pull_direction: [0, 0, 1]
 
@@ -109,6 +109,7 @@ features:
     max_gate_face_width_radius_ratio: 2.0  # 水口通道面宽度 / 流道半径上限
     max_gate_face_depth_radius_ratio: 2.0  # 水口通道面深度 / 流道半径上限
     max_outlet_plane_section_ratio: 10.0  # 出口平面面积 / 流道截面积上限
+    section_terminal_area_section_ratio: 20.0  # 孔口/锥形断面终止面的面积 / 流道截面积上限
   刻字:
     depth_range: [0.03, 1.0]   # 用户确认：刻字高度 < 1mm
     face_max_area: 25.0        # 刻字小面面积上限

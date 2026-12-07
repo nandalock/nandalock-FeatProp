@@ -1053,6 +1053,32 @@ class GateRule(Rule):
             return "GATE_OTHER_FEATURE"
         return None
 
+    def _section_terminal(self, m, frm, to, ctx, labels):
+        """水口末端的孔口/锥形断面：与流道 Z 重叠且面积不大，作为终止面。"""
+        f = m.faces[to]
+        if f.id == ctx["seed"] or f.id in ctx["runner_faces"] or f.id in ctx.get("cone_faces", ()):
+            return False
+        if labels.get(f.id) not in (None, "水口"):
+            return False
+        if f.id in ctx["passed_runner_faces"] or f.outer_wall or self._parting(m, f, ctx):
+            return False
+        radius = ctx.get("runner_radius")
+        if radius is None:
+            return False
+        if f.zmax < ctx["runner_zmin"] - ctx["tol"] or f.zmin > ctx["runner_zmax"] + ctx["tol"]:
+            return False
+        hole_walls = getattr(self, "_hole_walls", None)
+        if hole_walls is None:
+            hole_walls = {n for opening in m.hole_openings for n in opening.wall_faces}
+            self._hole_walls = hole_walls
+        if not (f.id in m.hole_support_faces
+                or (f.stype == "cone" and f.id in hole_walls)
+                or self._bore_wall(m, f)):
+            return False
+        limit = (float(self.P.get("section_terminal_area_section_ratio", 20.0))
+                 * math.pi * radius * radius)
+        return m.area_of(f.id) <= limit + ctx["tol"]
+
     def _face_too_large(self, m, face, ctx):
         if ctx.get("bottom_gate") and bool(self.P.get("bottom_gate_relax_size", True)):
             return False
@@ -1140,16 +1166,21 @@ class GateRule(Rule):
         return result
 
     def end_platforms(self, m, faces, ctx, labels):
-        if not ctx["channel_sides"] and m.faces[ctx["seed"]].stype != "cone":
-            return []
         selected = set(faces)
-        return sorted({to for frm in selected for to in m.neighbors(frm)
-                       if to not in selected and self._ahead(m.faces[frm], m.faces[to], ctx)
-                       and self._barrier(m, m.faces[to], ctx, labels) == "PARTING_RIM"})
+        terminals = sorted(set(ctx.get("section_terminals") or ()) - selected)
+        if not ctx["channel_sides"] and m.faces[ctx["seed"]].stype != "cone" and not terminals:
+            return []
+        platforms = {to for frm in selected for to in m.neighbors(frm)
+                     if to not in selected and self._ahead(m.faces[frm], m.faces[to], ctx)
+                     and self._barrier(m, m.faces[to], ctx, labels) == "PARTING_RIM"}
+        return sorted(platforms | set(terminals))
 
     def step(self, m, frm, to, e, ctx, frm_mode):
         t = m.faces[to]
         labels = ctx["session"].labels
+        if self._section_terminal(m, frm, to, ctx, labels):
+            ctx.setdefault("section_terminals", set()).add(t.id)
+            return "reject", "GATE_SECTION"
         barrier = self._barrier(m, t, ctx, labels)
         if barrier is not None:
             return "reject", barrier
