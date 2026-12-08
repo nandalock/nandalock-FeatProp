@@ -631,46 +631,6 @@ def _low_transition_continuation(model, main, cand, section, edge, params):
     return float(face.centroid[2]) <= top - drop + gp["shell_distance_tol"]
 
 
-def _touches_side_at_end(model, main, cand, structural, params):
-    """Check whether a low transition's far end runs into a side wall.
-
-    The direction is measured from the direct parent face to the candidate.
-    Only the far end of the candidate is inspected, so a side wall beside the
-    transition does not by itself reject an otherwise valid groove fragment.
-    """
-    rp, gp = params["features"]["流道"], params["geometry"]
-    side_limit = float(rp.get("low_transition_end_side_nz", 0.30))
-    parent = model.faces[main]
-    face = model.faces[cand]
-    direction = face.centroid - parent.centroid
-    if float(np.linalg.norm(direction)) <= gp["shell_distance_tol"]:
-        return False
-    direction = _unit(direction)
-    points = _points(face)
-    if not len(points):
-        return False
-    along = (points - parent.centroid) @ direction
-    span = float(along.max() - along.min())
-    end_start = float(along.max()) - max(0.35 * span, 2.0 * gp["mesh_deflection"])
-    for neighbor in model.neighbors(cand):
-        if neighbor == main or neighbor in structural:
-            continue
-        edge = model.edge(cand, neighbor)
-        if edge.etype != "concave":
-            continue
-        neighbor_face = model.faces[neighbor]
-        if not (neighbor_face.outer_wall or abs(float(neighbor_face.nz)) <= side_limit):
-            continue
-        for edge_id in edge.edge_ids:
-            ends = np.asarray(model.topology_edges[edge_id].endpoints, dtype=float)
-            if len(ends) != 2:
-                continue
-            station = float((ends.mean(axis=0) - parent.centroid) @ direction)
-            if station >= end_start:
-                return True
-    return False
-
-
 def _axis_junction(first, second, angle, tolerance, radius_ratio):
     """Two independently fitted sections meet near their axis ends."""
     if abs(float(first.axis @ second.axis)) >= math.cos(angle):
@@ -1077,8 +1037,6 @@ def _find_transition_wall_faces(model, members, attached, sections, params, pull
     base = list(attached.items())
     structural = set(members) | set(attached)
     out: dict[int, dict] = {}
-    rp = params["features"]["流道"]
-    parent_area_ratio = float(rp.get("low_transition_parent_area_ratio", 5.0))
     for main, info in base:
         if info.get("role") not in ("junction_transition", "end_cap", "wall_transition"):
             continue
@@ -1095,13 +1053,10 @@ def _find_transition_wall_faces(model, members, attached, sections, params, pull
             edge = model.edge(main, cand)
             if edge.etype != "tangent":
                 continue
-            if face.area > parent_area_ratio * model.faces[main].area:
-                continue
             local = _section_at_seam(model, main, cand, section)
             if _is_wall_transition(model, main, cand, local, params, pull, structural):
                 out[cand] = {"role": "wall_transition", "from": main}
-            elif (_low_transition_continuation(model, source, cand, section, edge, params)
-                  and not _touches_side_at_end(model, main, cand, structural, params)):
+            elif _low_transition_continuation(model, source, cand, section, edge, params):
                 out[cand] = {"role": "wall_transition", "from": main}
     return out
 

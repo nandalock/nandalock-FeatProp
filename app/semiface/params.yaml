@@ -2,8 +2,8 @@
 # 单位：mm / 度。拔模方向默认 +Z。
 # 所有阈值改这里，不改代码；每次改动请递增 params_version。
 # v0.2：按《Kimi-半自动标注种子规则_v0_2.xlsx》对齐层名、阈值与穿越规则。
-params_version: "0.4.19"
-rule_version: "v0.6.28"
+params_version: "0.4.20"
+rule_version: "v0.6.29"
 
 pull_direction: [0, 0, 1]
 
@@ -90,6 +90,11 @@ features:
     trapezoid_plane_max_area: 400.0  # 梯形流道的平面壁/底面积上限
     hole_to_runner_radius_ratio: [0.5, 2.0]  # 孔半径 / 进入孔的流道段半径
     passable: [孔]                   # 已标为孔的面仍须满足跨孔几何条件
+    seed_search_bbox_ratio: 0.15      # 种子搜索：包围盒宽/高相对容差
+    seed_search_bbox_tolerance: 0.10  # 种子搜索：包围盒宽/高绝对容差 mm
+    seed_search_radius_ratio: 0.05    # 种子搜索：半径相对容差
+    seed_search_radius_tolerance: 0.10 # 种子搜索：半径绝对容差 mm
+    seed_search_wrap_tolerance_deg: 15.0  # 种子搜索：包角允许差
   水口:
     product_area_ratio: 4.0    # 胶位面面积 / 相邻水口参考面面积的下限
     side_edge_zone_ratio: 0.25 # 轴向共边靠近水口截面两侧的范围，各占水口宽度的比例

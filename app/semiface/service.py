@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from . import load_params
 from .model_cache import PreparedModels
+from .seed_search import find_runner_seeds
 from .session import Session, _jsonable
 
 app = FastAPI(title="SemiFace 半自动面标注服务", version="0.1.0")
@@ -52,6 +53,11 @@ class ExcludeReq(BaseModel):
 
 class BatchGrowReq(BaseModel):
     feature_type: str | None = None
+
+
+class SeedSearchReq(BaseModel):
+    seed_face: int
+    include_labeled: bool = False
 
 
 class ExportReq(BaseModel):
@@ -106,6 +112,13 @@ def reset(mid: str):
 @app.get("/models/{mid}/faces")
 def faces(mid: str):
     return _ok(_s(mid).face_table())
+
+
+@app.post("/models/{mid}/runner/seeds")
+def runner_seeds(mid: str, req: SeedSearchReq):
+    s = _s(mid)
+    return _call(find_runner_seeds, s.m, req.seed_face, s.params, s.labels,
+                 req.include_labeled)
 
 
 @app.get("/models/{mid}/small_shells")
