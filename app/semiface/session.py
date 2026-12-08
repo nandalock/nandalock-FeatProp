@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import math
 
 import numpy as np
 
@@ -13,6 +14,17 @@ from .geometry import Model, load_model
 from .grow import GrowthResult, grow
 from .measure import common, measure, quality_gate
 from .runner_groove import runner_attachments
+
+
+class _LabelView:
+    """Give rules a temporary label overlay without committing session labels."""
+    def __init__(self, session, labels, active_followup=None):
+        self._session = session
+        self.labels = labels
+        self.active_followup = active_followup
+
+    def __getattr__(self, name):
+        return getattr(self._session, name)
 
 
 class Draft:
@@ -55,6 +67,8 @@ class Session:
         self.active_followup: dict | None = None
         self.batch: dict[str, dict] = {}
         self._batch_seq = 0
+        self.global_runner: dict | None = None
+        self.global_gate: dict | None = None
 
     @classmethod
     def open(cls, path: str, params: dict, operator: str = "") -> "Session":
@@ -76,6 +90,20 @@ class Session:
         if ftype == "流道":
             rule.collect_low_faces(self.m, r, self)
         return r
+
+    def _grow_with_labels(self, ftype: str, seed: int, labels: dict[int, str],
+                          active_followup: dict | None = None) -> GrowthResult:
+        """Grow one feature against a temporary label overlay (global batches)."""
+        rule = make_rule(ftype, self.params)
+        view = _LabelView(self, labels, active_followup)
+        start, ctx = rule.normalize(self.m, seed, view)
+        blocked = next((f for f in start if f in labels), None)
+        if blocked is not None and ftype != "分型面":
+            raise ValueError(f"种子面已被标注为「{labels[blocked]}」")
+        result = grow(self.m, rule, start, ctx, labels, rule.passable)
+        if ftype == "流道":
+            rule.collect_low_faces(self.m, result, view)
+        return result
 
     def _choose(self, seed: int, ftype: str | None):
         recs = recommend(self.m, seed, self.params, self)
@@ -404,10 +432,11 @@ class Session:
         gate_sources = set(v["faces"]) | {
             f for f in attached if attached_map[f].get("role") != "low_level"
         }
+        runner_top = max(float(self.m.faces[f].zmax) for f in v["faces"]) if v["faces"] else None
         candidates = [
             info for info, _ in gate_candidates(
                 self.m, runner_network, passed, self, self.params,
-                source_faces=gate_sources)
+                source_faces=gate_sources, runner_top=runner_top)
         ]
         claimed = set(attached_map)
         if claimed:
@@ -696,6 +725,346 @@ class Session:
                 "skipped": skipped,
                 "pending_followups": _jsonable(self.pending_followups),
                 "remaining_batch": len(self.batch)}
+
+    # ------------------------------------------------------------ 全局流道 / 水口
+    def _global_runner_view(self) -> dict:
+        g = self.global_runner
+        if g is None:
+            return {"status": "none"}
+        groups = [{k: v for k, v in group.items() if k != "result"}
+                  for group in g["groups"]]
+        faces = sorted({f for group in g["groups"] for f in group["faces"]})
+        attached = sorted({f for group in g["groups"] for f in group["attached_faces"]})
+        passed = sorted({f for group in g["groups"] for f in group["passed_faces"]})
+        return {
+            "status": g["status"],
+            "manual_seed": g["manual_seed"],
+            "seed_faces": list(g["seed_faces"]),
+            "groups": _jsonable(groups),
+            "group_count": len(groups),
+            "faces": faces,
+            "attached_faces": attached,
+            "passed_faces": passed,
+            "paint_faces": sorted(set(faces) | set(attached) | set(passed)),
+            "gate_candidates": _jsonable(g.get("gate_candidates") or []),
+            "gate_candidate_count": len(g.get("gate_candidates") or []),
+            "errors": _jsonable(g.get("errors") or []),
+        }
+
+    def _global_gate_view(self) -> dict:
+        g = self.global_gate
+        if g is None:
+            return {"status": "none", "seeds": [], "groups": []}
+        groups = [{k: v for k, v in group.items() if k != "result"}
+                  for group in g.get("groups", [])]
+        faces = sorted({f for group in groups for f in group["faces"]})
+        return {
+            "status": g["status"],
+            "seeds": _jsonable(g.get("seeds") or []),
+            "seed_count": len(g.get("seeds") or []),
+            "groups": _jsonable(groups),
+            "group_count": len(groups),
+            "faces": faces,
+            "paint_faces": faces,
+            "errors": _jsonable(g.get("errors") or []),
+        }
+
+    def global_state(self) -> dict:
+        return {"runner": self._global_runner_view(), "gate": self._global_gate_view()}
+
+    def _global_gate_candidates(self, groups, labels: dict[int, str]) -> list[dict]:
+        """Scan the final runner networks; dedupe gate seeds by face."""
+        view = _LabelView(self, labels)
+        found: dict[int, dict] = {}
+        for group in groups:
+            network = set(group["faces"]) | set(group["attached_faces"])
+            passed = set(group["passed_faces"])
+            roles = group.get("attached_roles") or {}
+            sources = set(group["faces"]) | {
+                f for f in group["attached_faces"]
+                if roles.get(str(f)) != "low_level"
+            }
+            runner_top = (max(float(self.m.faces[f].zmax) for f in group["faces"])
+                          if group["faces"] else None)
+            for info, result in gate_candidates(
+                    self.m, network, passed, view, self.params,
+                    source_faces=sources, runner_top=runner_top):
+                seed = info["seed_face"]
+                if seed in labels:
+                    continue
+                item = found.get(seed)
+                if item is None:
+                    item = dict(info)
+                    item["source_runner"] = info.get("source_runner")
+                    item["source_runners"] = [info.get("source_runner")]
+                    item["source_groups"] = [group["group_id"]]
+                    direction = result.ctx.get("direction")
+                    item["direction"] = ([round(float(x), 6) for x in direction]
+                                         if direction is not None else None)
+                    found[seed] = item
+                else:
+                    if info.get("source_runner") is not None:
+                        item["source_runners"] = sorted(
+                            set(item.get("source_runners") or ())
+                            | {info["source_runner"]})
+                    item["source_groups"] = sorted(
+                        set(item.get("source_groups") or ())
+                        | {group["group_id"]})
+                    for key in ("outlet_faces", "end_platform_faces",
+                                "passed_runner_faces"):
+                        item[key] = sorted(set(item.get(key) or ())
+                                           | set(info.get(key) or ()))
+        return [found[s] for s in sorted(found,
+                                         key=lambda s: (-self.m.area_of(s), s))]
+
+    def expand_global_runners(self, manual_seed: int, seeds=()) -> dict:
+        """Phase 1: grow every runner seed against one shared reservation."""
+        if self.draft is not None:
+            raise ValueError("当前还有草稿未确认，不能执行全局流道扩展")
+        if self.batch:
+            raise ValueError("当前还有批量草稿未处理")
+        if self.global_runner is not None:
+            raise ValueError("已有全局流道结果，请先确认或放弃")
+        if manual_seed not in self.m.faces:
+            raise ValueError(f"面号不存在：{manual_seed}")
+        if manual_seed in self.labels:
+            raise ValueError(f"该面已标注为「{self.labels[manual_seed]}」")
+
+        candidates = [int(s) for s in seeds if int(s) in self.m.faces]
+        if not candidates:
+            from .seed_search import find_runner_seeds
+            found = find_runner_seeds(self.m, manual_seed, self.params, self.labels)
+            candidates = [int(item["face"]) for item in found["candidates"]]
+        ordered = [manual_seed]
+        for seed in candidates:
+            if seed != manual_seed and seed not in ordered:
+                ordered.append(seed)
+        ordered = ordered[:1] + sorted(ordered[1:],
+                                       key=lambda s: (-self.m.area_of(s), s))
+
+        labels = dict(self.labels)
+        reserved: set[int] = set()
+        consumed: set[int] = set()
+        groups: list[dict] = []
+        errors: list[dict] = []
+        for seed in ordered:
+            if seed in labels or seed in reserved or seed in consumed:
+                continue
+            try:
+                result = self._grow_with_labels("流道", seed, labels)
+            except ValueError as exc:
+                errors.append({"seed_face": seed, "message": str(exc)})
+                continue
+            faces = sorted(set(result.faces()) - set(result.passed()))
+            attached_map = runner_attachments(result)
+            attached = sorted(f for f in attached_map
+                              if f not in labels and f not in reserved)
+            passed = sorted(set(result.passed()) - set(attached_map))
+            occupied = set(faces) | set(attached)
+            overlap = occupied & reserved
+            if overlap:
+                errors.append({"seed_face": seed,
+                               "message": "与已扩展流道重叠：" +
+                                          ", ".join(str(f) for f in sorted(overlap)[:10])})
+                continue
+            consumed.update(s for s in ordered if s in occupied)
+            reserved.update(occupied)
+            labels.update({f: "流道" for f in occupied})
+            attrs = measure(self.m, "流道", result, faces, self.params)
+            groups.append({
+                "group_id": f"GR-{len(groups) + 1:03d}",
+                "start_seed": seed,
+                "consumed_seeds": sorted(s for s in ordered if s in occupied),
+                "faces": faces,
+                "attached_faces": attached,
+                "attached_roles": {str(f): attached_map[f].get("role") for f in attached},
+                "passed_faces": passed,
+                "paint_faces": sorted(set(faces) | set(attached) | set(passed)),
+                "attributes": attrs,
+                "gate_errors": quality_gate(self.m, "流道", attrs),
+                "result": result,
+            })
+        if not groups:
+            detail = errors[0]["message"] if errors else "没有可用种子"
+            raise ValueError("没有可扩展的流道：" + detail)
+
+        gate_preview = self._global_gate_candidates(groups, labels)
+        self.global_runner = {
+            "status": "preview", "manual_seed": manual_seed,
+            "seed_faces": ordered, "groups": groups,
+            "errors": errors, "gate_candidates": gate_preview,
+        }
+        self.global_gate = None
+        return self._global_runner_view()
+
+    def confirm_global_runners(self) -> dict:
+        g = self.global_runner
+        if g is None or g["status"] != "preview":
+            raise ValueError("没有待确认的全局流道预览")
+        blocked = [{"group_id": group["group_id"], "seed_face": group["start_seed"],
+                    "gate_errors": group["gate_errors"]}
+                   for group in g["groups"] if group["gate_errors"]]
+        if blocked:
+            return {"status": "blocked", "groups": blocked,
+                    "global": self._global_runner_view()}
+        records = []
+        for group in g["groups"]:
+            rec = self._make_record(
+                "流道", group["faces"], group["paint_faces"], group["start_seed"],
+                group["result"], group["attributes"], 1, set(), set(), False,
+                "人工确认(全局流道)")
+            group["feature_id"] = rec["feature_id"]
+            records.append(rec)
+        g["status"] = "confirmed"
+        g["records"] = [{"feature_id": rec["feature_id"],
+                         "seed_face_id": rec["seed_face_id"]} for rec in records]
+        return {"status": "saved", "records": records,
+                "global": self._global_runner_view()}
+
+    def discard_global_runners(self) -> dict:
+        self.global_runner = None
+        self.global_gate = None
+        return {"status": "discarded"}
+
+    def search_global_gates(self) -> dict:
+        """Phase 2: rescan gate seeds after all runner labels are final."""
+        g = self.global_runner
+        if g is None or g["status"] != "confirmed":
+            raise ValueError("请先确认全局流道，再搜索水口种子")
+        seeds = self._global_gate_candidates(g["groups"], dict(self.labels))
+        self.global_gate = {"status": "seeds", "seeds": seeds, "groups": [],
+                            "errors": []}
+        return self._global_gate_view()
+
+    def expand_global_gates(self, seed_faces=()) -> dict:
+        """Phase 3: grow all gate seeds against runner and prior-gate barriers."""
+        if self.draft is not None:
+            raise ValueError("当前还有草稿未确认，不能执行全局水口扩展")
+        if self.batch:
+            raise ValueError("当前还有批量草稿未处理")
+        if self.global_runner is None or self.global_runner["status"] != "confirmed":
+            raise ValueError("请先确认全局流道")
+        if self.global_gate is None or self.global_gate["status"] not in ("seeds", "preview"):
+            self.search_global_gates()
+        selected = {int(s) for s in seed_faces}
+        seeds = [item for item in self.global_gate["seeds"]
+                 if not selected or int(item["seed_face"]) in selected]
+        if not seeds:
+            raise ValueError("没有可扩展的水口种子")
+
+        ordered = sorted(seeds, key=lambda item: (
+            -self.m.area_of(int(item["seed_face"])), int(item["seed_face"])))
+        runner_tops = {
+            group["group_id"]: max(float(self.m.faces[f].zmax) for f in group["faces"])
+            for group in self.global_runner["groups"] if group.get("faces")
+        }
+        labels = dict(self.labels)
+        reserved: set[int] = set()
+        consumed: set[int] = set()
+        groups: list[dict] = []
+        errors: list[dict] = []
+        for item in ordered:
+            seed = int(item["seed_face"])
+            if seed in labels or seed in reserved or seed in consumed:
+                continue
+            source_tops = [runner_tops[gid] for gid in item.get("source_groups", ())
+                           if gid in runner_tops]
+            active = {"feature_type": "水口",
+                      "source_runner": item.get("source_runner"),
+                      "passed_runner_faces": item.get("passed_runner_faces", []),
+                      "runner_top": max(source_tops) if source_tops else None}
+            try:
+                result = self._grow_with_labels("水口", seed, labels, active)
+            except ValueError as exc:
+                errors.append({"seed_face": seed, "message": str(exc)})
+                continue
+            faces = sorted(set(result.faces()))
+            overlap = set(faces) & reserved
+            if overlap:
+                errors.append({"seed_face": seed,
+                               "message": "与已扩展水口重叠：" +
+                                          ", ".join(str(f) for f in sorted(overlap)[:10])})
+                continue
+            attrs = measure(self.m, "水口", result, faces, self.params)
+            gate_errors = list(quality_gate(self.m, "水口", attrs))
+            radius = result.ctx.get("runner_radius")
+            if radius:
+                section_area = math.pi * float(radius) ** 2
+                area_limit = (float(self.params["features"]["水口"].get(
+                    "max_global_gate_area_section_ratio", 30.0)) * section_area)
+                width_limit = (float(self.params["features"]["水口"].get(
+                    "max_global_gate_width_radius_ratio", 6.0)) * float(radius))
+                if float(attrs.get("area") or 0.0) > area_limit:
+                    gate_errors.append("全局水口面积超过上限")
+                if float(attrs.get("width") or 0.0) > width_limit:
+                    gate_errors.append("全局水口宽度超过上限")
+            if len(faces) > int(self.params["features"]["水口"].get(
+                    "max_global_gate_face_count", 80)):
+                gate_errors.append("全局水口面数超过上限")
+            if gate_errors:
+                errors.append({
+                    "seed_face": seed,
+                    "message": "；".join(gate_errors),
+                    "face_count": len(faces),
+                    "area": round(float(attrs.get("area") or 0.0), 3),
+                    "width": round(float(attrs.get("width") or 0.0), 3),
+                    "skipped": True,
+                })
+                continue
+            consumed.update(int(other["seed_face"]) for other in ordered
+                            if int(other["seed_face"]) in faces)
+            reserved.update(faces)
+            labels.update({f: "水口" for f in faces})
+            direction = result.ctx.get("direction")
+            groups.append({
+                "group_id": f"GG-{len(groups) + 1:03d}",
+                "start_seed": seed,
+                "source_runner": item.get("source_runner"),
+                "source_face": item.get("detected_from", seed),
+                "source_runners": item.get("source_runners", []),
+                "direction": ([round(float(x), 6) for x in direction]
+                              if direction is not None else None),
+                "faces": faces,
+                "paint_faces": faces,
+                "passed_faces": sorted(set(result.passed())),
+                "attributes": attrs,
+                "gate_errors": gate_errors,
+                "result": result,
+            })
+        if not groups:
+            detail = errors[0]["message"] if errors else "没有可用种子"
+            raise ValueError("没有可扩展的水口：" + detail)
+        self.global_gate = {"status": "preview", "seeds": seeds,
+                            "groups": groups, "errors": errors}
+        return self._global_gate_view()
+
+    def confirm_global_gates(self) -> dict:
+        g = self.global_gate
+        if g is None or g["status"] != "preview":
+            raise ValueError("没有待确认的全局水口预览")
+        blocked = [{"group_id": group["group_id"], "seed_face": group["start_seed"],
+                    "gate_errors": group["gate_errors"]}
+                   for group in g["groups"] if group["gate_errors"]]
+        if blocked:
+            return {"status": "blocked", "groups": blocked,
+                    "global": self._global_gate_view()}
+        records = []
+        for group in g["groups"]:
+            rec = self._make_record(
+                "水口", group["faces"], group["paint_faces"], group["start_seed"],
+                group["result"], group["attributes"], 1, set(), set(), False,
+                "人工确认(全局水口)")
+            group["feature_id"] = rec["feature_id"]
+            records.append(rec)
+        g["status"] = "confirmed"
+        g["records"] = [{"feature_id": rec["feature_id"],
+                         "seed_face_id": rec["seed_face_id"]} for rec in records]
+        return {"status": "saved", "records": records,
+                "global": self._global_gate_view()}
+
+    def discard_global_gates(self) -> dict:
+        self.global_gate = None
+        return {"status": "discarded"}
 
     def _make_record(self, ftype, faces, paint_faces, seed, result, attrs, clicks, added, removed,
                      type_changed, status):

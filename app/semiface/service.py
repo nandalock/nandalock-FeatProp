@@ -60,6 +60,15 @@ class SeedSearchReq(BaseModel):
     include_labeled: bool = False
 
 
+class GlobalRunnerExpandReq(BaseModel):
+    seed_face: int
+    seeds: list[int] = []
+
+
+class GlobalGateExpandReq(BaseModel):
+    seed_faces: list[int] = []
+
+
 class ExportReq(BaseModel):
     path: str | None = None
 
@@ -119,6 +128,46 @@ def runner_seeds(mid: str, req: SeedSearchReq):
     s = _s(mid)
     return _call(find_runner_seeds, s.m, req.seed_face, s.params, s.labels,
                  req.include_labeled)
+
+
+@app.get("/models/{mid}/global")
+def global_state(mid: str):
+    return _ok(_s(mid).global_state())
+
+
+@app.post("/models/{mid}/global/runners/expand")
+def expand_global_runners(mid: str, req: GlobalRunnerExpandReq):
+    return _call(_s(mid).expand_global_runners, req.seed_face, req.seeds)
+
+
+@app.post("/models/{mid}/global/runners/confirm")
+def confirm_global_runners(mid: str):
+    return _call(_s(mid).confirm_global_runners)
+
+
+@app.post("/models/{mid}/global/runners/discard")
+def discard_global_runners(mid: str):
+    return _call(_s(mid).discard_global_runners)
+
+
+@app.post("/models/{mid}/global/gates/search")
+def search_global_gates(mid: str):
+    return _call(_s(mid).search_global_gates)
+
+
+@app.post("/models/{mid}/global/gates/expand")
+def expand_global_gates(mid: str, req: GlobalGateExpandReq):
+    return _call(_s(mid).expand_global_gates, req.seed_faces)
+
+
+@app.post("/models/{mid}/global/gates/confirm")
+def confirm_global_gates(mid: str):
+    return _call(_s(mid).confirm_global_gates)
+
+
+@app.post("/models/{mid}/global/gates/discard")
+def discard_global_gates(mid: str):
+    return _call(_s(mid).discard_global_gates)
 
 
 @app.get("/models/{mid}/small_shells")

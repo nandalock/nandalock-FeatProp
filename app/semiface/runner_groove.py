@@ -101,8 +101,18 @@ def _section(model, fid, pull, params, strict=True):
 
 def seed_section(model, seed, params):
     """Relaxed local section for a seed explicitly chosen by the operator."""
+    key = (int(seed), str(params.get("params_version", "")),
+           tuple(float(v) for v in params.get("pull_direction", (0, 0, 1))))
+    cache = getattr(model, "_seed_section_cache", None)
+    if cache is None:
+        cache = {}
+        setattr(model, "_seed_section_cache", cache)
+    if key in cache:
+        return cache[key]
     pull = _unit(np.asarray(params["pull_direction"], dtype=float))
-    return _section(model, seed, pull, params, strict=False)
+    section = _section(model, seed, pull, params, strict=False)
+    cache[key] = section
+    return section
 
 
 def runner_attachments(result):
@@ -571,11 +581,41 @@ def _is_end_cap(model, main, cand, section, edge, params, pull, tolerance_ratio=
     return float(rho.min()) <= 0.5 * r and wrap >= math.pi
 
 
+def _wall_transition_too_wide(model, cand, section, params, pull):
+    """A wall strip must stay within the runner diameter across the section."""
+    rp, gp = params["features"]["流道"], params["geometry"]
+    side, _ = _section_frame(section, pull)
+    points = _points(model.faces[cand]) - section.origin
+    width = float(np.ptp(points @ side))
+    limit = (float(rp.get("wall_transition_max_width_diameter_ratio", 1.0))
+             * 2.0 * section.radius + 2.0 * gp["shell_distance_tol"])
+    return width > limit
+
+
+def _crosses_end_section(model, main, cand, attached, params):
+    """Reject a second-layer wall face that runs beyond an end cap's cross-section."""
+    rp, gp = params["features"]["流道"], params["geometry"]
+    info = attached.get(main) or {}
+    if info.get("role") != "end_cap":
+        return False
+    grand = info.get("from")
+    if grand is None or grand not in model.faces:
+        return False
+    outward = model.faces[main].centroid - model.faces[grand].centroid
+    if float(np.linalg.norm(outward)) <= gp["shell_distance_tol"]:
+        return False
+    beyond = float((model.faces[cand].centroid - model.faces[main].centroid)
+                   @ _unit(outward))
+    return beyond > float(rp.get("wall_transition_end_section_tolerance", 1.0))
+
+
 def _is_wall_transition(model, main, cand, section, params, pull, members):
     """Narrow wall strip: stays on the body arc and does not run into the outside."""
     rp, gp = params["features"]["流道"], params["geometry"]
     r = section.radius
     tolerance = gp["shell_distance_tol"]
+    if _wall_transition_too_wide(model, cand, section, params, pull):
+        return False
     main_neighbors = [n for n in model.neighbors(cand) if n in members]
     if not main_neighbors:
         return False
@@ -1052,6 +1092,9 @@ def _find_transition_wall_faces(model, members, attached, sections, params, pull
                 continue
             edge = model.edge(main, cand)
             if edge.etype != "tangent":
+                continue
+            if (_wall_transition_too_wide(model, cand, section, params, pull)
+                    or _crosses_end_section(model, main, cand, attached, params)):
                 continue
             local = _section_at_seam(model, main, cand, section)
             if _is_wall_transition(model, main, cand, local, params, pull, structural):

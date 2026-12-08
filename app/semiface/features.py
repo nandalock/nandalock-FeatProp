@@ -351,8 +351,9 @@ class RunnerRule(Rule):
 
         gate_sources = members | {fid for fid, info in attached.items()
                                   if info.get("role") != "low_level"}
+        runner_top = max(float(m.faces[f].zmax) for f in members) if members else None
         candidates = gate_candidates(m, structural, passed, session, self.params,
-                                     source_faces=gate_sources)
+                                     source_faces=gate_sources, runner_top=runner_top)
         candidate_seeds = {info["seed_face"] for info, _ in candidates}
         candidate_outlets = {fid for info, _ in candidates
                              for fid in (*info.get("outlet_faces", ()),
@@ -775,7 +776,8 @@ class GateRule(Rule):
                 values.append(min(float(point[2]) for point in topo.endpoints))
         return min(values) if values else None
 
-    def _start(self, m, seed, session, source_runner=None, runner_faces=(), passed=()):
+    def _start(self, m, seed, session, source_runner=None, runner_faces=(), passed=(),
+               runner_top=None):
         f = m.faces[seed]
         labels = session.labels
         runner = {n for n, label in labels.items() if label == "流道"} | set(runner_faces)
@@ -812,10 +814,17 @@ class GateRule(Rule):
             raise ValueError("无法从流道确定水口方向")
         runner_zmax = max([src.zmax] + [m.faces[n].zmax for n in m.neighbors(src.id) if n in runner])
         runner_zmin = min([src.zmin] + [m.faces[n].zmin for n in m.neighbors(src.id) if n in runner])
+        seed_top_limit = runner_zmax if runner_top is None else float(runner_top)
+        if float(f.zmin) > seed_top_limit + tol:
+            raise ValueError("水口种子最低点高于流道顶部")
         edge_min_z = self._shared_edge_min_z(m, src.id, seed)
         runner_radius = self._runner_radius(m, src, runner)
         bottom_gate = False
         if runner_radius is not None:
+            clearance = (float(self.P.get("gate_seed_min_below_runner_radius_ratio", 0.20))
+                         * runner_radius)
+            if float(f.zmin) > seed_top_limit - clearance + tol:
+                raise ValueError("水口种子最低点未足够低于流道顶部")
             if edge_min_z is not None and edge_min_z >= runner_zmax - tol:
                 raise ValueError("水口与流道共享边未低于流道顶部")
             bottom_tol = max(
@@ -829,7 +838,21 @@ class GateRule(Rule):
             section_area = math.pi * runner_radius * runner_radius
             top_z_tolerance = max(
                 tol, float(self.P.get("top_z_tolerance_radius_ratio", 0.10)) * runner_radius)
-            if not relax_bottom_size:
+            if relax_bottom_size:
+                area_limit = (float(self.P.get("bottom_gate_max_seed_area_section_ratio", 8.0))
+                              * section_area)
+                if m.area_of(seed) > area_limit:
+                    raise ValueError("底部水口种子面积超过放宽上限")
+                height = float(f.zmax - f.zmin)
+                height_limit = (float(self.P.get(
+                    "bottom_gate_max_seed_height_diameter_ratio", 2.0))
+                    * 2.0 * runner_radius)
+                if abs(float(f.nz)) <= float(self.P.get(
+                        "bottom_gate_max_seed_side_nz", 0.30)) and height > height_limit + tol:
+                    raise ValueError("底部水口种子是大侧面")
+                if height > height_limit + tol:
+                    raise ValueError("底部水口种子高度超过流道直径允许范围")
+            else:
                 if m.area_of(seed) > float(self.P.get("max_seed_area_section_ratio", 2.0)) * section_area:
                     raise ValueError("水口种子面积大于流道截面允许范围")
                 width, depth = gate_section(f, direction / norm)
@@ -962,7 +985,8 @@ class GateRule(Rule):
         follow = getattr(session, "active_followup", None) or {}
         if follow.get("feature_type") == self.name:
             return self._start(m, seed, session, follow.get("source_runner"),
-                               passed=follow.get("passed_runner_faces", ()))
+                               passed=follow.get("passed_runner_faces", ()),
+                               runner_top=follow.get("runner_top"))
         try:
             return self._start(m, seed, session)
         except ValueError as original:
@@ -1555,7 +1579,8 @@ def gate_reserved_faces(candidates):
     return reserved
 
 
-def gate_candidates(m, runner_faces, passed, session, params, source_faces=None):
+def gate_candidates(m, runner_faces, passed, session, params, source_faces=None,
+                    runner_top=None):
     """扫描流道边界，把通向型腔的水口候选登记为后续特征。
 
     ``source_faces`` limits which runner-side faces may be used as a gate
@@ -1563,6 +1588,8 @@ def gate_candidates(m, runner_faces, passed, session, params, source_faces=None)
     """
     runner = set(runner_faces)
     sources = set(source_faces) if source_faces is not None else set(runner)
+    if runner_top is None and source_faces is None and runner:
+        runner_top = max(float(m.faces[f].zmax) for f in runner)
     passed = set(passed)
     labels = session.labels
     runner_rule = RunnerRule(params, "流道")
@@ -1581,7 +1608,8 @@ def gate_candidates(m, runner_faces, passed, session, params, source_faces=None)
             continue
         source = gate_rule._pick_source(m, b, src, runner)
         try:
-            start, gctx = gate_rule._start(m, b, session, source, runner, passed)
+            start, gctx = gate_rule._start(
+                m, b, session, source, runner, passed, runner_top=runner_top)
         except ValueError:
             continue
         min_outlet_area = m.area_of(b) * gate_rule.P["product_area_ratio"]

@@ -2,8 +2,8 @@
 # 单位：mm / 度。拔模方向默认 +Z。
 # 所有阈值改这里，不改代码；每次改动请递增 params_version。
 # v0.2：按《Kimi-半自动标注种子规则_v0_2.xlsx》对齐层名、阈值与穿越规则。
-params_version: "0.4.21"
-rule_version: "v0.6.29"
+params_version: "0.4.26"
+rule_version: "v0.6.39"
 
 pull_direction: [0, 0, 1]
 
@@ -84,6 +84,8 @@ features:
     seam_bend_tolerance_deg: 45.0     # 接缝前后槽底切向允许转角
     attachment_lip_radius_ratio: 0.25  # 槽壁过渡面允许超出槽半径的唇口比例
     attachment_inside_fraction: 0.80  # 槽壁过渡面截线落在主槽圆弧内的最小比例
+    wall_transition_max_width_diameter_ratio: 1.0  # 槽壁过渡面横向宽度 / 流道直径上限
+    wall_transition_end_section_tolerance: 1.0  # 第二层槽壁面越过端面的允许距离 mm
     end_cap_arc_tolerance_ratio: 0.10  # 圆头端面共享边与槽口弧长的相对容差
     end_cap_large_plane_tolerance_factor: 1.5  # 端面外侧为分型面/大平面时的弧长容差倍数
     end_cap_sphere_radius_ratio: 1.10  # 圆头端面点到端部圆心的最大距离 / 槽半径
@@ -101,10 +103,14 @@ features:
     side_margin_ratio: 0.5     # 左右各外扩种子宽度的比例；总横向宽度 = 种子宽度 2 倍
     runner_axis_tolerance_deg: 45.0  # 水口方向与流道轴线允许夹角；侧向水口不登记
     bottom_gate_z_radius_ratio: 0.25  # 共享边最低 Z 距流道底部不超过此比例×半径，视为底部水口
-    bottom_gate_relax_size: true  # 底部水口放开种子/通道面积和宽深限制
+    bottom_gate_relax_size: true  # 底部水口放开普通种子的面积和宽深限制
+    bottom_gate_max_seed_area_section_ratio: 8.0  # 底部水口种子面积放宽后的上限 / 流道截面积
+    bottom_gate_max_seed_height_diameter_ratio: 2.0  # 底部水口种子高度 / 流道直径上限
+    bottom_gate_max_seed_side_nz: 0.30  # 底部水口种子近竖直侧面的 |nz| 上限
     bottom_gate_skip_axis: true   # 底部水口不要求沿流道轴向
     bottom_gate_top_radius_ratio: 0.25  # 底部水口允许高出流道顶的容差 / 流道半径
     top_z_tolerance_radius_ratio: 0.10  # 与流道最高 Z 的持平判定容差 / 流道半径
+    gate_seed_min_below_runner_radius_ratio: 0.20  # 水口种子最低点至少低于流道顶部的距离 / 流道半径
     max_width: null            # 可选的截面宽度上限
     max_depth: null            # 可选的截面深度上限
     max_width_radius_ratio: 2.0  # 水口截面宽度 / 流道半径上限
@@ -115,6 +121,9 @@ features:
     max_gate_face_depth_radius_ratio: 2.0  # 水口通道面深度 / 流道半径上限
     max_outlet_plane_section_ratio: 10.0  # 出口平面面积 / 流道截面积上限
     section_terminal_area_section_ratio: 20.0  # 孔口/锥形断面终止面的面积 / 流道截面积上限
+    max_global_gate_area_section_ratio: 30.0  # 全局水口单组面积 / 流道截面积上限
+    max_global_gate_face_count: 80    # 全局水口单组面数上限
+    max_global_gate_width_radius_ratio: 8.0  # 全局水口单组宽度 / 流道半径上限
   刻字:
     depth_range: [0.03, 1.0]   # 用户确认：刻字高度 < 1mm
     face_max_area: 25.0        # 刻字小面面积上限

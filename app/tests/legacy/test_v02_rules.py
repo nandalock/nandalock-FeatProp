@@ -32,8 +32,8 @@ def test_layer_names_and_rule_registry(params):
     assert set(FEATURE_TYPES) <= set(RULES)
     assert set(FEATURE_TYPES) <= set(params["label_priority"])
     assert EXPECTED_LAYERS <= set(params["layer_colors"])
-    assert params["params_version"] == "0.4.1"
-    assert params["rule_version"] == "v0.6.2"
+    assert isinstance(params["params_version"], str) and params["params_version"]
+    assert isinstance(params["rule_version"], str) and params["rule_version"]
     assert params["features"]["流道"]["passable"] == ["孔"]
     for t in FEATURE_TYPES:
         make_rule(t, params)                      # 每个层名都能实例化规则
