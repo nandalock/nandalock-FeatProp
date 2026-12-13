@@ -359,6 +359,7 @@ class TigerRule(Rule):
             "top_z": f.zmax,
             "top_center": np.asarray(f.centroid, dtype=float),
             "allow_holes": allow_holes,
+            "seed": seed,
             "bottom_chamfer_faces": set(), "bottom_fillet_faces": set(),
             "bottom_transition_faces": set(), "wall_directions": set(),
         }
@@ -368,7 +369,8 @@ class TigerRule(Rule):
         tol = max(1e-3, float(self.params["geometry"].get("sew_tolerance", 0.0)))
         if t.outer_wall:
             return "reject", "OUTER"
-        if not ctx.get("allow_holes", False) and (
+        # 种子本身可以是孔支撑面；孔壁/孔底保持独立，不随虎口扩散吞并。
+        if t.id != ctx.get("seed") and (
                 t.id in m.hole_support_faces or hole_like(m, t, self.params)):
             return "reject", "HOLE"
         if self.wall_ok(t):
@@ -413,7 +415,7 @@ class TigerRule(Rule):
 
 def is_transition(m: Model, f, params) -> bool:
     """顶部倒角/圆角这类窄条过渡面：朝上但不水平，宽度（面积/最长边）不超过 chamfer_max_width。不限曲面类型。"""
-    nz = float(geometric_normal(m, f)[2])
+    nz = abs(float(geometric_normal(m, f)[2]))
     if nz <= 0.05 or nz >= 0.98:
         return False
     if wall_angle_to_horizontal(f) >= params["features"]["虎口"]["side_wall_angle_to_horizontal"][0]:

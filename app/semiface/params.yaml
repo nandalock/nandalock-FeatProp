@@ -2,8 +2,8 @@
 # 单位：mm / 度。拔模方向默认 +Z。
 # 所有阈值改这里，不改代码；每次改动请递增 params_version。
 # v0.2：按《Kimi-半自动标注种子规则_v0_2.xlsx》对齐层名、阈值与穿越规则。
-params_version: "0.4.38"
-rule_version: "v0.6.61"
+params_version: "0.4.39"
+rule_version: "v0.6.62"
 
 pull_direction: [0, 0, 1]
 
@@ -54,11 +54,46 @@ features:
   虎口:
     side_wall_angle_to_horizontal: [70.0, 90.0]   # 侧壁与水平面夹角范围
     large_flat_area_ratio: 0.08  # 面积 ≥ 全模×此比例的平面不作台顶/凹虎口底面（防止把分型面当底面）
-    seed_max_area_ratio: 1.5     # 虎口候选单张面面积 / 参考面面积上限
-    seed_search_min_area_ratio: 0.70  # 虎口候选面积下限（Z 不同）
-    seed_search_same_z_min_area_ratio: 0.5  # 虎口候选面积下限（Z 接近参考面）
+    seed_max_area_ratio: 3.0     # 虎口候选单张面面积 / 参考面面积上限（宽松，仅防超大平面）
+    seed_search_min_area: 0.5    # 参与评分的种子面最小面积 mm²
+    seed_search_min_area_ratio: 0.70  # 兼容旧参数；评分机制不再用它硬过滤
+    seed_search_same_z_min_area_ratio: 0.5  # 兼容旧参数
     seed_search_same_z_tolerance: 0.5  # 判定台顶/底面同 Z 的容差 mm
     bottom_fillet_max_radius: 5.0  # 凹虎口底部圆角过渡面的宽松半径上限
+    allow_hole_support_seed: true  # 孔支撑面允许作为虎口台顶/底面种子
+    lock_edge_dist: 50.0           # 虎口离镶件外边最大距离 mm（R06）
+    lock_draft_min: 3.0            # 虎口最小斜度 °（R06）
+    lock_draft_max: 15.0           # 虎口最大斜度 °（R06）
+    lock_h_min: 3.0                # 虎口最小高度 mm（R06，3C 档）
+    seed_scoring:
+      enabled: true
+      auto_accept_score: 80.0      # ≥ 此分数且局验通过，自动进入高置信度队列
+      review_score: 60.0           # 60~80 为待确认；<60 排除
+      z_tolerance: 1.0             # 台面 Z 相似度衰减 mm
+      height_tolerance: 2.0        # 特征高度相似度衰减 mm
+      draft_tolerance_deg: 5.0     # 拔模角差异衰减 °
+      wall_angle_tolerance_deg: 10.0  # 侧壁角度差异衰减 °
+      edge_distance_tolerance: 20.0   # 到外边距离差异衰减 mm
+      weights:
+        wall_structure: 25.0
+        gender: 15.0
+        symmetry: 20.0
+        base_z: 10.0
+        height: 10.0
+        outline: 10.0
+        draft_angle: 5.0
+        edge_position: 5.0
+      symmetry:
+        enabled: true
+        mirror_x: true
+        mirror_y: true
+        rotation_180: true
+        rectangle_completion: true
+        position_tolerance: 3.0    # 预测位置命中容差 mm
+        search_radius_ratio: 1.5   # 局部搜索半径 / 参考面 bbox 对角线
+    height:
+      base_plane_z_tolerance: 1.0  # 基准面与侧壁端部的高度容差 mm
+      base_plane_min_area: 1.0     # 基准面最小面积 mm²
   流道:
     radius_range: [0.5, 10.0]
     wrap_range_deg: [110.0, 250.0]

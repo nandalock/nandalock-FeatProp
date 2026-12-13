@@ -175,8 +175,8 @@ def _tiger(m, faces, params, ctx):
     angs = [wall_angle_to_horizontal(m.faces[f]) for f in walls]
     wall_set = set(walls)
     rings = sorted({s.id for f in walls for s in m.shells_for(f, WALL_RING) if set(s.faces) <= wall_set})
-    zs = [m.faces[f].zmin for f in faces]
     top_z = max(m.faces[f].zmax for f in tops) if tops else None
+    female = bool(ctx.get("female", False))
     center = (np.mean([m.faces[f].centroid for f in tops], axis=0)
               if tops else np.zeros(3))
     directions = set()
@@ -188,13 +188,48 @@ def _tiger(m, faces, params, ctx):
         directions.add(("+X" if vector[axis] >= 0 else "-X") if axis == 0 else
                        ("+Y" if vector[axis] >= 0 else "-Y"))
     vertical = [f for f in walls if m.faces[f].slope_class == "垂直面"]
-    return {"male": not ctx.get("female", False), "top_faces": tops, "wall_faces": walls, "wall_count": len(walls),
+    face_set, top_set = set(faces), set(tops)
+    non_top = [f for f in faces if f not in top_set]
+    base_z, height_source = None, "none"
+    if non_top:
+        target = (max(m.faces[f].zmax for f in non_top) if female
+                  else min(m.faces[f].zmin for f in non_top))
+        hp = params["features"]["虎口"].get("height", {})
+        z_tol = float(hp.get("base_plane_z_tolerance", 1.0))
+        min_area = float(hp.get("base_plane_min_area", 1.0))
+        bases = {}
+        for f in non_top:
+            for n in m.neighbors(f):
+                if n in face_set or n in top_set:
+                    continue
+                candidate = m.faces[n]
+                if candidate.outer_wall or n in m.hole_support_faces:
+                    continue
+                if candidate.slope_class != "平坦面" or abs(float(candidate.nz)) < 0.98:
+                    continue
+                z = candidate.zmax if female else candidate.zmin
+                if abs(float(z) - target) > z_tol or candidate.area < min_area:
+                    continue
+                shared = sum(m.edge(f, n).length for f in non_top if n in m.neighbors(f))
+                bases[n] = (shared, candidate.area, float(z))
+        if bases:
+            best = max(bases, key=lambda n: (bases[n][0], bases[n][1], -abs(bases[n][2] - target)))
+            base_z, height_source = bases[best][2], "base_plane"
+        else:
+            base_z, height_source = target, "wall_range"
+    if base_z is None or top_z is None:
+        height = None
+    elif female:
+        height = max(0.0, base_z - top_z)
+    else:
+        height = max(0.0, top_z - base_z)
+    return {"male": not female, "top_faces": tops, "wall_faces": walls, "wall_count": len(walls),
             "wall_ring_ids": rings, "wall_directions": sorted(directions),
             "wall_direction_count": len(directions),
             "vertical_wall_faces": vertical,
             "bottom_chamfer_faces": sorted(set(ctx.get("bottom_chamfer_faces", ())).intersection(faces)),
             "bottom_fillet_faces": sorted(set(ctx.get("bottom_fillet_faces", ())).intersection(faces)),
-            "height": _r((top_z - min(zs)) if top_z is not None else None),
+            "height": _r(height), "base_z": _r(base_z), "height_source": height_source,
             "side_wall_angle_min": _r(min(angs) if angs else None), "side_wall_angle_max": _r(max(angs) if angs else None),
             "top_area": _r(sum(m.faces[f].area for f in tops))}
 
