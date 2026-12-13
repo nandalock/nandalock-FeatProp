@@ -33,6 +33,7 @@ class LoadReq(BaseModel):
 class GrowReq(BaseModel):
     seed_face: int
     feature_type: str | None = None
+    manual: bool = False
 
 
 class TypeReq(BaseModel):
@@ -64,6 +65,7 @@ class SeedSearchReq(BaseModel):
 class GlobalRunnerExpandReq(BaseModel):
     seed_face: int
     seeds: list[int] = []
+    manual: bool = False
 
 
 class GlobalGateExpandReq(BaseModel):
@@ -163,6 +165,12 @@ def global_state(mid: str):
     return _ok(_s(mid).global_state())
 
 
+@app.post("/models/{mid}/global/{kind}/edit")
+def edit_global(mid: str, kind: str, req: EditReq):
+    """调整未确认的扩散预览，保留原分组和附属面的角色。"""
+    return _call(_s(mid).edit_global, kind, req.add, req.remove)
+
+
 @app.post("/models/{mid}/global/runners/expand")
 def expand_global_runners(mid: str, req: GlobalRunnerExpandReq):
     return _call(_s(mid).expand_global_runners, req.seed_face, req.seeds)
@@ -180,7 +188,7 @@ def discard_global_runners(mid: str):
 
 @app.post("/models/{mid}/global/tigers/expand")
 def expand_global_tigers(mid: str, req: GlobalRunnerExpandReq):
-    return _call(_s(mid).expand_global_tigers, req.seed_face, req.seeds)
+    return _call(_s(mid).expand_global_tigers, req.seed_face, req.seeds, req.manual)
 
 
 @app.post("/models/{mid}/global/tigers/confirm")
@@ -233,7 +241,7 @@ def preview(mid: str, seed_face: int, feature_type: str | None = None):
 @app.post("/models/{mid}/grow")
 def grow(mid: str, req: GrowReq):
     """点击种子面（若有草稿则先隐式确认）。"""
-    return _call(_s(mid).grow, req.seed_face, req.feature_type)
+    return _call(_s(mid).grow, req.seed_face, req.feature_type, req.manual)
 
 
 @app.get("/models/{mid}/draft")
@@ -248,7 +256,7 @@ def set_type(mid: str, req: TypeReq):
 
 @app.post("/models/{mid}/draft/edit")
 def edit(mid: str, req: EditReq):
-    """兜底：Ctrl/Alt 逐面加减。"""
+    """调整当前单个草稿的面集。"""
     return _call(_s(mid).edit, req.add, req.remove)
 
 

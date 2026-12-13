@@ -79,6 +79,21 @@ def test_runner_detects_gate_followup(params, gate_step):
                for x in s.get_followups())
 
 
+def test_manual_gate_seed_and_preview_edit(params, gate_step):
+    s = Session.open(str(gate_step), params)
+    runner = _runner_face(s.m).id
+    s.expand_global_runners(runner, [runner])
+    assert s.confirm_global_runners()["status"] == "saved"
+    gate = s.search_global_gates()["seeds"][0]["seed_face"]
+    s.global_gate["seeds"] = []  # 模拟自动搜索漏掉该水口
+    original = s.expand_global_gates([gate])
+    assert gate in original["paint_faces"]
+    extra = next(fid for fid in s.m.faces if fid not in original["paint_faces"] and fid not in s.labels)
+    assert extra in s.edit_global("gates", add=[extra])["paint_faces"]
+    assert s.edit_global("gates", remove=[extra])["paint_faces"] == original["paint_faces"]
+    assert s.confirm_global_gates()["status"] == "saved"
+
+
 def test_gate_without_glue_and_glue_seed(params, gate_step):
     s = Session.open(str(gate_step), params)
     s.grow(_runner_face(s.m).id, "流道")

@@ -64,6 +64,17 @@ def test_runner_low_contacts_are_added_with_the_local_height_ceiling():
     assert draft["paint_faces"] == [1, 3, 4]
     assert {row["ceiling_z"] for row in draft["growth_log"] if row["mode"] == "attached"} == {10}
 
+    queue = session.fresh()
+    queue.expand_global_runners(1, [1])
+    edited = queue.edit_global("runners", remove=[4], add=[5])
+    assert edited["attached_faces"] == [3]
+    assert edited["paint_faces"] == [1, 3, 5]
+    saved = queue.confirm_global_runners()["records"][0]
+    assert saved["attached_runner_face_ids"] == [3]
+    assert saved["paint_face_ids"] == [1, 3, 5]
+    assert saved["attributes"]["attached_faces"] == [3]
+    assert saved["correction_faces"] == {"added": [5], "removed": [4]}
+
     session.edit(remove=[9])
     record = session.confirm()["record"]
     assert record["attached_runner_face_ids"] == [3, 4]

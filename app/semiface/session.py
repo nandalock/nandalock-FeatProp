@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+from copy import copy
 import json
 import math
 
@@ -43,6 +44,9 @@ class Draft:
         self.followup: dict | None = None
         self.related: list[dict] = []
         self.related_key = None
+        self.original_context: set[int] | None = None
+        self.original_related: list[dict] | None = None
+        self.manual = False
 
 
 class Session:
@@ -127,8 +131,11 @@ class Session:
             return t, r, recs
         raise ValueError(str(last_err) if last_err else "无法生长")
 
-    def grow(self, seed: int, ftype: str | None = None) -> dict:
-        """点击种子面。若存在草稿，先隐式确认上一个特征。"""
+    def grow(self, seed: int, ftype: str | None = None, manual: bool = False) -> dict:
+        """点击种子面。若存在草稿，先隐式确认上一个特征。
+
+        manual=True 表示种子由工程师手动选定，质量门只提示不拦截。
+        """
         if seed not in self.m.faces:
             raise ValueError(f"面号不存在：{seed}")
         if seed in self.labels:
@@ -139,6 +146,7 @@ class Session:
                 return res
         t, r, recs = self._choose(seed, ftype)
         self.draft = Draft(t, seed, r, recs)
+        self.draft.manual = manual
         return self.view()
 
     def preview(self, seed: int, ftype: str | None = None) -> dict:
@@ -184,16 +192,50 @@ class Session:
         r = self._grow(ftype, d.seed)
         nd = Draft(ftype, d.seed, r, d.recs)
         nd.click_count, nd.type_changed = d.click_count + 1, True
+        nd.manual = d.manual
         self.draft = nd
         return self.view()
 
+    def _face_changes(self, add, remove):
+        add, remove = set(add), set(remove)
+        if add & remove:
+            raise ValueError("同一个面不能同时增加和移除")
+        if (add | remove) - self.m.faces.keys():
+            raise ValueError("选面不属于当前模型，请重新加载")
+        return add, remove
+
     def edit(self, add=(), remove=()) -> dict:
-        d = self._need_draft()
-        d.added |= set(add)
-        d.removed |= set(remove)
-        d.added -= set(remove)
+        old = self._need_draft()
+        add, remove = self._face_changes(add, remove)
+        # 在副本上重算。取消删除时恢复原有的穿越/附属角色。
+        d = copy(old)
+        original = set(d.result.faces()) | set(d.result.passed())
+        if d.ftype == "流道":
+            original.update(runner_attachments(d.result))
+        elif d.ftype == "虎口":
+            if d.original_context is None:
+                d.original_context = set(self._tiger_context(original))
+            original.update(d.original_context)
+        elif d.ftype == "水口":
+            if d.original_related is None:
+                d.original_related = d.related
+            for item in d.original_related:
+                original.update(item["faces"])
+        d.added = (old.added | (add - original)) - remove
+        d.removed = (old.removed | (remove - old.added)) - add
         d.click_count += len(add) + len(remove)
-        return self.view()
+        if add:
+            d.manual = True
+        self.draft = d
+        try:
+            if not self.faces():
+                raise ValueError("请保留主体面，或放弃整个草稿")
+            return self.view()
+        except Exception as exc:
+            self.draft = old
+            if isinstance(exc, (ValueError, IndexError, KeyError)):
+                raise ValueError(f"请保留可测量的主体面。{exc}") from exc
+            raise
 
     def complement_parting(self) -> dict:
         if self.draft is not None:
@@ -340,13 +382,17 @@ class Session:
                         if f not in d.removed and f not in attached_map)
         context: list[int] = []
         if d.ftype == "虎口":
-            context = [f for f in self._tiger_context(set(fs) | set(passed)) if f not in d.removed]
+            if d.original_context is None:
+                context = self._tiger_context(set(fs) | set(passed))
+            else:
+                context = sorted(d.original_context - d.removed)
         attached = sorted(f for f in attached_map if f not in d.removed and f not in self.labels)
         if len(attached) != len(attached_map):
             attrs.update(attached_faces=attached, attached_face_count=len(attached),
                          attached_area=round(sum(self.m.faces[f].area for f in attached), 3))
         # 草稿阶段也显示水口候选；确认后会基于最终流道网络重新扫描并入队。
         if d.ftype == "流道":
+            attrs["bridged_holes"] = passed
             followups = self._runner_followups(d, fs, passed, attached)
         else:
             followups = self._draft_followups(d, fs, passed, attrs)
@@ -354,6 +400,15 @@ class Session:
         related = self._related_gate_features(d, fs, attrs)
         if related:
             paint = sorted(set(paint).union(*(item["faces"] for item in related)))
+        errors = quality_gate(self.m, d.ftype, attrs)
+        if d.original_related is not None:
+            for item in related:
+                errors.extend(quality_gate(self.m, item["feature_type"], item["attributes"]))
+        gate_warnings = []
+        if d.manual:
+            # 人工选种/人工补面：质量门只提示，不阻止确认。
+            gate_warnings = errors
+            errors = []
         seed_only = bool(d.result.ctx.get("seed_only")) and len(fs) <= 1
         warnings = ["仅种子面，未找到连续槽段，请确认"] if seed_only else []
         return {"status": "draft", "feature_type": d.ftype, "seed_face_id": d.seed, "recommended": d.recs,
@@ -363,7 +418,8 @@ class Session:
                 "vertical_faces": vertical_faces,
                 "seed_only": seed_only, "warnings": warnings,
                 "paint_faces": paint,
-                "attributes": attrs, "gate_errors": quality_gate(self.m, d.ftype, attrs),
+                "attributes": attrs, "gate_errors": errors,
+                "gate_warnings": gate_warnings,
                 "click_count": d.click_count, "multi_label_faces": sorted(f for f in fs if f in self.labels),
                 "color": self.params["layer_colors"].get(d.ftype),
                 "growth_log": d.result.trace,
@@ -442,7 +498,7 @@ class Session:
                 self.m, runner_network, passed, self, self.params,
                 source_faces=gate_sources, runner_top=runner_top)
         ]
-        claimed = set(attached_map)
+        claimed = attached
         if claimed:
             candidates = [
                 info for info in candidates
@@ -474,6 +530,16 @@ class Session:
     def _related_gate_features(self, d, faces, attrs):
         if d.ftype != "水口" or d.origin != "click" or not faces:
             return []
+        if d.original_related is not None:
+            # 修改一个关联面时，不重新扩散或丢弃同组的其他高亮面。
+            related = []
+            for item in d.original_related:
+                members = sorted(set(item["faces"]) - d.removed)
+                if members:
+                    attrs = measure(self.m, item["feature_type"], item["result"], members, self.params)
+                    related.append(dict(item, faces=members, attributes=attrs))
+            d.related = related
+            return related
         key = (frozenset(faces), frozenset(d.removed), tuple(sorted(self.labels.items())))
         if d.related_key == key:
             return d.related
@@ -793,13 +859,124 @@ class Session:
             "errors": _jsonable(g.get("errors") or []),
         }
 
+    def _global_gate_errors(self, result, faces, attrs):
+        gate_errors = list(quality_gate(self.m, "水口", attrs))
+        radius = result.ctx.get("runner_radius")
+        if radius:
+            section_area = math.pi * float(radius) ** 2
+            area_limit = (float(self.params["features"]["水口"].get(
+                "max_global_gate_area_section_ratio", 30.0)) * section_area)
+            width_limit = (float(self.params["features"]["水口"].get(
+                "max_global_gate_width_radius_ratio", 6.0)) * float(radius))
+            if float(attrs.get("area") or 0.0) > area_limit:
+                gate_errors.append("全局水口面积超过上限")
+            if float(attrs.get("width") or 0.0) > width_limit:
+                gate_errors.append("全局水口宽度超过上限")
+        if len(faces) > int(self.params["features"]["水口"].get(
+                "max_global_gate_face_count", 80)):
+            gate_errors.append("全局水口面数超过上限")
+        return gate_errors
+
+    def _assign_extra_faces(self, groups, selected, extra):
+        """先按共边传播；不相连的补面归到最近的保留组。"""
+        owners = {f: i for i, group in enumerate(groups)
+                  for f in group["paint_faces"] if f in selected}
+        if not owners:
+            raise ValueError("请至少保留一个原结果面，或放弃后重新扩散")
+        extra = set(extra)
+        while extra:
+            step = {}
+            for fid in sorted(extra):
+                adjacent = [n for n in self.m.neighbors(fid) if n in owners]
+                if adjacent:
+                    near = min(adjacent, key=lambda n: (math.dist(
+                        self.m.faces[fid].centroid, self.m.faces[n].centroid), n))
+                    step[fid] = owners[near]
+            if not step:
+                if len(groups) == 1:
+                    owners.update(dict.fromkeys(extra, 0))
+                    break
+                fid = min(extra)
+                near = min(owners, key=lambda n: (math.dist(
+                    self.m.faces[fid].centroid, self.m.faces[n].centroid), n))
+                step[fid] = owners[near]
+            owners.update(step)
+            extra.difference_update(step)
+        return owners
+
+    def edit_global(self, kind, add=(), remove=()):
+        choices = {
+            "tigers": ("虎口", self.global_tiger, self._global_tiger_view),
+            "runners": ("流道", self.global_runner, self._global_runner_view),
+            "gates": ("水口", self.global_gate, self._global_gate_view),
+        }
+        if kind not in choices:
+            raise ValueError("不支持该扩散类型")
+        feature, preview, view = choices[kind]
+        if not preview or preview["status"] != "preview":
+            raise ValueError("没有可调整的扩散预览")
+        add, remove = self._face_changes(add, remove)
+        original = preview.get("original_groups", preview["groups"])
+        before = {f for g in preview["groups"] for f in g["paint_faces"]}
+        selected = (before | add) - remove
+        initial = {f for g in original for f in g["paint_faces"]}
+        extra = selected - initial
+        if extra & self.labels.keys():
+            raise ValueError("补选面已属于其他已确认特征，请取消该面后重试")
+        owners = self._assign_extra_faces(original, selected, extra)
+        groups = []
+        for i, base in enumerate(original):
+            added = sorted(f for f in extra if owners[f] == i)
+            paint = sorted((selected & set(base["paint_faces"])) | set(added))
+            if not paint:
+                continue
+            faces = sorted((selected & set(base["faces"])) | set(added))
+            if not faces:
+                raise ValueError("请保留该组的主体面，或取消整组高亮")
+            group = dict(base, faces=faces, paint_faces=paint, added=added,
+                         removed=sorted(set(base["paint_faces"]) - selected))
+            if feature != "水口":
+                group["passed_faces"] = sorted(selected & set(base["passed_faces"]))
+            result = base["result"]
+            attrs = measure(self.m, feature, result, faces, self.params)
+            if feature == "流道":
+                attached = sorted(selected & set(base["attached_faces"]))
+                group.update(attached_faces=attached, attached_roles={
+                    str(f): base["attached_roles"].get(str(f)) for f in attached})
+                attrs.update(attached_faces=attached, attached_face_count=len(attached),
+                             attached_area=round(sum(self.m.faces[f].area for f in attached), 3),
+                             bridged_holes=group["passed_faces"])
+            group["attributes"] = attrs
+            gate = (self._global_gate_errors(result, faces, attrs)
+                    if feature == "水口" else quality_gate(self.m, feature, attrs))
+            if feature == "虎口":
+                # 人工补面的虎口组：质量门只提示，不阻止确认。
+                manual_group = bool(preview.get("manual")) or bool(add)
+                group["gate_errors"] = [] if manual_group else gate
+                group["gate_warnings"] = gate if manual_group else []
+                group["manual"] = manual_group
+            else:
+                group["gate_errors"] = gate
+            groups.append(group)
+        # 全部重算成功后才替换预览。原始分组只存一次，便于恢复被删除的面。
+        if feature == "流道":
+            labels = dict(self.labels)
+            for group in groups:
+                labels.update(dict.fromkeys(group["faces"] + group["attached_faces"], "流道"))
+            preview["gate_candidates"] = self._global_gate_candidates(groups, labels)
+        preview.update(original_groups=original, groups=groups)
+        return view()
+
     def global_state(self) -> dict:
         return {"runner": self._global_runner_view(),
                 "gate": self._global_gate_view(),
                 "tiger": self._global_tiger_view()}
 
-    def expand_global_tigers(self, manual_seed: int, seeds=()) -> dict:
-        """Queue-expand tiger seeds; earlier tiger faces become barriers."""
+    def expand_global_tigers(self, manual_seed: int, seeds=(), manual: bool = False) -> dict:
+        """Queue-expand tiger seeds; earlier tiger faces become barriers.
+
+        manual=True 表示队列由工程师人工确认，质量门只提示不拦截。
+        """
         if self.draft is not None:
             raise ValueError("当前还有草稿未确认，不能执行虎口队列扩散")
         if self.batch:
@@ -853,6 +1030,7 @@ class Session:
             reserved.update(occupied)
             labels.update({f: "虎口" for f in occupied})
             attrs = measure(self.m, "虎口", result, faces, self.params)
+            gate = quality_gate(self.m, "虎口", attrs)
             groups.append({
                 "group_id": f"GT-{len(groups) + 1:03d}",
                 "start_seed": seed,
@@ -861,14 +1039,16 @@ class Session:
                 "passed_faces": passed,
                 "paint_faces": sorted(set(faces) | set(passed)),
                 "attributes": attrs,
-                "gate_errors": quality_gate(self.m, "虎口", attrs),
+                "gate_errors": [] if manual else gate,
+                "gate_warnings": gate if manual else [],
+                "manual": manual,
                 "result": result,
             })
         if not groups:
             detail = errors[0]["message"] if errors else "没有可用种子"
             raise ValueError("没有可扩展的虎口：" + detail)
         self.global_tiger = {
-            "status": "preview", "manual_seed": manual_seed,
+            "status": "preview", "manual_seed": manual_seed, "manual": manual,
             "seed_faces": ordered, "groups": groups, "errors": errors,
         }
         return self._global_tiger_view()
@@ -889,7 +1069,8 @@ class Session:
             rec = self._make_record(
                 "虎口", group["faces"], group["paint_faces"],
                 group["start_seed"], group["result"], group["attributes"],
-                1, set(), set(), False, "人工确认(虎口队列)")
+                1 + len(group.get("added", ())) + len(group.get("removed", ())),
+                group.get("added", ()), group.get("removed", ()), False, "人工确认(虎口队列)")
             group["feature_id"] = rec["feature_id"]
             records.append(rec)
         g["status"] = "confirmed"
@@ -1045,7 +1226,9 @@ class Session:
         for group in g["groups"]:
             rec = self._make_record(
                 "流道", group["faces"], group["paint_faces"], group["start_seed"],
-                group["result"], group["attributes"], 1, set(), set(), False,
+                group["result"], group["attributes"],
+                1 + len(group.get("added", ())) + len(group.get("removed", ())),
+                group.get("added", ()), group.get("removed", ()), False,
                 "人工确认(全局流道)")
             group["feature_id"] = rec["feature_id"]
             records.append(rec)
@@ -1083,6 +1266,11 @@ class Session:
         selected = {int(s) for s in seed_faces}
         seeds = [item for item in self.global_gate["seeds"]
                  if not selected or int(item["seed_face"]) in selected]
+        # 手动点选的水口也走正常的种子定位，不能被自动候选白名单过滤。
+        for fid in sorted(selected - {item["seed_face"] for item in seeds}):
+            if fid not in self.m.faces or fid in self.labels:
+                raise ValueError(f"水口种子不存在或已标注：{fid}")
+            seeds.append({"seed_face": fid, "manual": True})
         if not seeds:
             raise ValueError("没有可扩展的水口种子")
 
@@ -1108,7 +1296,7 @@ class Session:
                       "passed_runner_faces": item.get("passed_runner_faces", []),
                       "runner_top": max(source_tops) if source_tops else None}
             try:
-                result = self._grow_with_labels("水口", seed, labels, active)
+                result = self._grow_with_labels("水口", seed, labels, None if item.get("manual") else active)
             except ValueError as exc:
                 errors.append({"seed_face": seed, "message": str(exc)})
                 continue
@@ -1120,21 +1308,7 @@ class Session:
                                           ", ".join(str(f) for f in sorted(overlap)[:10])})
                 continue
             attrs = measure(self.m, "水口", result, faces, self.params)
-            gate_errors = list(quality_gate(self.m, "水口", attrs))
-            radius = result.ctx.get("runner_radius")
-            if radius:
-                section_area = math.pi * float(radius) ** 2
-                area_limit = (float(self.params["features"]["水口"].get(
-                    "max_global_gate_area_section_ratio", 30.0)) * section_area)
-                width_limit = (float(self.params["features"]["水口"].get(
-                    "max_global_gate_width_radius_ratio", 6.0)) * float(radius))
-                if float(attrs.get("area") or 0.0) > area_limit:
-                    gate_errors.append("全局水口面积超过上限")
-                if float(attrs.get("width") or 0.0) > width_limit:
-                    gate_errors.append("全局水口宽度超过上限")
-            if len(faces) > int(self.params["features"]["水口"].get(
-                    "max_global_gate_face_count", 80)):
-                gate_errors.append("全局水口面数超过上限")
+            gate_errors = self._global_gate_errors(result, faces, attrs)
             if gate_errors:
                 errors.append({
                     "seed_face": seed,
@@ -1153,7 +1327,7 @@ class Session:
             groups.append({
                 "group_id": f"GG-{len(groups) + 1:03d}",
                 "start_seed": seed,
-                "source_runner": item.get("source_runner"),
+                "source_runner": result.ctx.get("source_runner", item.get("source_runner")),
                 "source_face": item.get("detected_from", seed),
                 "source_runners": item.get("source_runners", []),
                 "direction": ([round(float(x), 6) for x in direction]
@@ -1186,7 +1360,9 @@ class Session:
         for group in g["groups"]:
             rec = self._make_record(
                 "水口", group["faces"], group["paint_faces"], group["start_seed"],
-                group["result"], group["attributes"], 1, set(), set(), False,
+                group["result"], group["attributes"],
+                1 + len(group.get("added", ())) + len(group.get("removed", ())),
+                group.get("added", ()), group.get("removed", ()), False,
                 "人工确认(全局水口)")
             group["feature_id"] = rec["feature_id"]
             records.append(rec)

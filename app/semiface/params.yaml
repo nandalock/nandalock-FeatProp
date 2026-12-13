@@ -3,7 +3,7 @@
 # 所有阈值改这里，不改代码；每次改动请递增 params_version。
 # v0.2：按《Kimi-半自动标注种子规则_v0_2.xlsx》对齐层名、阈值与穿越规则。
 params_version: "0.4.38"
-rule_version: "v0.6.60"
+rule_version: "v0.6.61"
 
 pull_direction: [0, 0, 1]
 

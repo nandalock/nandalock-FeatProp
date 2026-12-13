@@ -192,8 +192,8 @@ def _tiger(m, faces, params, ctx):
             "wall_ring_ids": rings, "wall_directions": sorted(directions),
             "wall_direction_count": len(directions),
             "vertical_wall_faces": vertical,
-            "bottom_chamfer_faces": sorted(ctx.get("bottom_chamfer_faces", ())),
-            "bottom_fillet_faces": sorted(ctx.get("bottom_fillet_faces", ())),
+            "bottom_chamfer_faces": sorted(set(ctx.get("bottom_chamfer_faces", ())).intersection(faces)),
+            "bottom_fillet_faces": sorted(set(ctx.get("bottom_fillet_faces", ())).intersection(faces)),
             "height": _r((top_z - min(zs)) if top_z is not None else None),
             "side_wall_angle_min": _r(min(angs) if angs else None), "side_wall_angle_max": _r(max(angs) if angs else None),
             "top_area": _r(sum(m.faces[f].area for f in tops))}
