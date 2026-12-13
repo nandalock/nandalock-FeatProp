@@ -15,6 +15,7 @@ import math
 from collections import deque
 
 import numpy as np
+from OCP.TopAbs import TopAbs_REVERSED
 
 from .geometry import Model
 from .grow import grow
@@ -40,6 +41,18 @@ def up(f, params) -> bool:
 
 def wall_angle_to_horizontal(f) -> float:
     return 90.0 - float(np.mean(f.slope_alpha))
+
+
+def geometric_normal(m: Model, f) -> np.ndarray:
+    """Normal independent of STEP TopoDS face orientation (matches PowerMill view)."""
+    normal = np.asarray(f.normal, dtype=float)
+    topo = m.topo_faces.get(f.id)
+    try:
+        if topo is not None and int(topo.Orientation()) == int(TopAbs_REVERSED):
+            normal = -normal
+    except Exception:
+        pass
+    return normal
 
 
 def group_wrap(m: Model, f) -> float:
@@ -246,7 +259,69 @@ class TigerRule(Rule):
         return (not up(f, self.params)) and lo <= wall_angle_to_horizontal(f) <= hi
 
     def is_flat_top(self, m, f) -> bool:
-        return f.nz >= 0.98 and m.area_of(f.id) < self.P["large_flat_area_ratio"] * m.total_area
+        return (f.slope_class == "平坦面"
+                and m.area_of(f.id) < self.P["large_flat_area_ratio"] * m.total_area)
+
+    def _bottom_transition_kind(self, m, f) -> str | None:
+        """Classify a concave-bottom chamfer/fillet loosely enough for real B-splines."""
+        if f.outer_wall:
+            return None
+        if f.stype == "plane":
+            angle = wall_angle_to_horizontal(f)
+            if 0.5 <= angle < self.P["side_wall_angle_to_horizontal"][0]:
+                longest = max((m.edge(f.id, n).length for n in m.neighbors(f.id)),
+                              default=0.0)
+                if (longest > 0 and
+                        f.area / longest <= self.params["slope"]["chamfer_max_width"] + 1e-6):
+                    return "chamfer"
+            return None
+        if f.stype in ("cylinder", "torus", "sphere", "bspline"):
+            limit = float(self.P.get("bottom_fillet_max_radius",
+                                     self.params["geometry"]["fillet_max_radius"]))
+            if f.radius is not None and f.radius > limit + 1e-6:
+                return None
+            # 不要求严格相切或相同半径；窄条 B 样条也接受。
+            if f.stype != "bspline" and not f.concave and not f.fillet:
+                return None
+            return "fillet"
+        return None
+
+    def _female_patch(self, m, start, session) -> bool:
+        """Use the inward/outward normal of nearby walls; robust through fillets."""
+        center = np.mean([m.faces[n].centroid for n in start], axis=0)
+        seen, frontier, vote = set(start), set(start), 0
+        for _ in range(2):
+            nxt = set()
+            for f in frontier:
+                for n in m.neighbors(f):
+                    if n in seen or n in session.labels or m.faces[n].outer_wall:
+                        continue
+                    nxt.add(n)
+            for n in nxt:
+                face = m.faces[n]
+                if not self.wall_ok(face):
+                    continue
+                vector = np.asarray(face.centroid, dtype=float)[:2] - center[:2]
+                normal = np.asarray(face.normal, dtype=float)[:2]
+                if float(np.linalg.norm(vector)) <= self.params["geometry"]["shell_distance_tol"]:
+                    continue
+                dot = float(vector @ normal)
+                if dot < 0:
+                    vote += 1
+                elif dot > 0:
+                    vote -= 1
+            seen |= nxt
+            frontier = nxt
+        return vote > 0
+
+    def _wall_direction(self, m, f, ctx) -> str | None:
+        center = np.asarray(ctx.get("top_center", f.centroid), dtype=float)[:2]
+        vector = np.asarray(f.centroid, dtype=float)[:2] - center
+        if float(np.linalg.norm(vector)) <= self.params["geometry"]["shell_distance_tol"]:
+            return None
+        axis = int(np.argmax(np.abs(vector)))
+        return ("+X" if vector[axis] >= 0 else "-X") if axis == 0 else \
+               ("+Y" if vector[axis] >= 0 else "-Y")
 
     def walls_near(self, m, seed) -> list[int]:
         """从台顶出发，隔一层过渡面以内能碰到的、角度合格的侧壁（用于类型推荐）。"""
@@ -261,24 +336,68 @@ class TigerRule(Rule):
         return sorted(set(out))
 
     def normalize(self, m, seed, session):
-        """第一版：种子面就是用户点击的面，不再自动从侧壁/倒角找台顶。"""
+        """工程师必须点平坦的台顶或凹虎口底面；允许合并相连共面片。"""
         f = m.faces[seed]
         big = self.P["large_flat_area_ratio"] * m.total_area
-        if f.nz < 0.98:
-            raise ValueError("虎口第一版只支持直接点击台顶（凹虎口点底面）；请勿点击侧壁或倒角")
+        if f.slope_class != "平坦面":
+            raise ValueError("虎口种子必须是平坦面（凸虎口台顶或凹虎口底面）；请勿点击侧壁或倒角")
+        if f.outer_wall:
+            raise ValueError("种子面位于模具外壁，不能作为虎口台面")
         if m.area_of(seed) >= big:
-            raise ValueError("种子面面积过大，像分型面；请点虎口的台顶")
-        start = planar_start(m, seed, session)
-        own = set(start)
-        etypes = [m.edge(face, n).etype for face in start for n in m.neighbors(face) if n not in own]
-        female = etypes.count("concave") > etypes.count("convex")
-        return list(start), {"female": female, "tops": own, "top_z": max(m.faces[n].zmax for n in start)}
+            raise ValueError("种子面面积过大，像分型面；请点虎口的台顶或凹虎口底面")
+        start = [seed]
+        own = {seed}
+        female = self._female_patch(m, start, session)
+        if not female:
+            etypes = [m.edge(face, n).etype for face in start
+                      for n in m.neighbors(face) if n not in own]
+            female = etypes.count("concave") > etypes.count("convex")
+        allow_holes = (seed in m.hole_support_faces or
+                       any(seed in opening.support_faces for opening in m.hole_openings))
+        return list(start), {
+            "female": female, "tops": own,
+            "top_z": f.zmax,
+            "top_center": np.asarray(f.centroid, dtype=float),
+            "allow_holes": allow_holes,
+            "bottom_chamfer_faces": set(), "bottom_fillet_faces": set(),
+            "bottom_transition_faces": set(), "wall_directions": set(),
+        }
 
     def step(self, m, frm, to, e, ctx, frm_mode):
         t = m.faces[to]
-        if t.outer_wall or t.facing_down:
+        tol = max(1e-3, float(self.params["geometry"].get("sew_tolerance", 0.0)))
+        if t.outer_wall:
             return "reject", "OUTER"
-        from_top_ring = frm in ctx["tops"] or frm_mode == "pass"
+        if not ctx.get("allow_holes", False) and (
+                t.id in m.hole_support_faces or hole_like(m, t, self.params)):
+            return "reject", "HOLE"
+        if self.wall_ok(t):
+            if ctx["female"] and t.zmin < ctx["top_z"] - tol:
+                return "reject", "SIDE_WALL_BELOW"
+            if not ctx["female"] and t.zmax > ctx["top_z"] + tol:
+                return "reject", "ABOVE_TOP"
+            direction = self._wall_direction(m, t, ctx)
+            if direction:
+                ctx.setdefault("wall_directions", set()).add(direction)
+            reason = "SIDE_WALL_VERTICAL" if t.slope_class == "垂直面" else "SIDE_WALL"
+            return "in", "RING_WALL" if m.same_shell(frm, to, WALL_RING) else reason
+
+        from_top_ring = (frm in ctx["tops"] or frm_mode == "pass" or
+                         frm in ctx.get("bottom_transition_faces", ()))
+        if ctx["female"] and (from_top_ring or
+                              to in ctx.get("bottom_transition_faces", ())):
+            kind = self._bottom_transition_kind(m, t)
+            if kind == "chamfer":
+                ctx.setdefault("bottom_chamfer_faces", set()).add(to)
+                ctx.setdefault("bottom_transition_faces", set()).add(to)
+                return "pass", "BOTTOM_CHAMFER"
+            if kind == "fillet":
+                ctx.setdefault("bottom_fillet_faces", set()).add(to)
+                ctx.setdefault("bottom_transition_faces", set()).add(to)
+                return "pass", "BOTTOM_FILLET"
+
+        if t.facing_down:
+            return "reject", "OUTER"
         if not ctx["female"] and is_transition(m, t, self.params):
             if from_top_ring:
                 return "pass", "TOP_TRANSITION"
@@ -289,14 +408,13 @@ class TigerRule(Rule):
             return "reject", "ADJ_PARTING" if not ctx["female"] else "RIM"
         if not ctx["female"] and t.zmax > ctx["top_z"] + 1e-3:
             return "reject", "ABOVE_TOP"
-        if self.wall_ok(t):
-            return "in", "RING_WALL" if m.same_shell(frm, to, WALL_RING) else "SIDE_WALL"
         return "reject", "WALL_ANGLE_OUT"       # 角度不合格的面是硬停止
 
 
 def is_transition(m: Model, f, params) -> bool:
     """顶部倒角/圆角这类窄条过渡面：朝上但不水平，宽度（面积/最长边）不超过 chamfer_max_width。不限曲面类型。"""
-    if f.nz <= 0.05 or f.nz >= 0.98:
+    nz = float(geometric_normal(m, f)[2])
+    if nz <= 0.05 or nz >= 0.98:
         return False
     if wall_angle_to_horizontal(f) >= params["features"]["虎口"]["side_wall_angle_to_horizontal"][0]:
         return False                                   # 够陡的面是侧壁，不是过渡面
@@ -408,7 +526,9 @@ class RunnerRule(Rule):
             terminations=({seed: item[1] for seed, item in limits.items()}
                           if use_main_stops else None),
             plane_stop_at_ceiling=plane_stop,
-            terminal_at_ceiling=terminal_stop)
+            terminal_at_ceiling=terminal_stop,
+            runner_radius=result.ctx.get("radius"),
+            params=self.params)
         if low:
             result.ctx["runner_attachments"] = attached | low
             result.trace = [row for row in result.trace if row["face"] not in low]
@@ -685,6 +805,44 @@ def gate_section(f, direction):
     return float(u.max() - u.min()), float(v.max() - v.min())
 
 
+def _arc_radius(chord, length):
+    """Radius of the minor circular arc with the given chord and length."""
+    if chord <= 1e-9 or length <= chord + 1e-9:
+        return None
+    if length >= math.pi * chord / 2:
+        return None
+    low, high = chord / 2.0, max(length, chord) * 10.0
+    for _ in range(60):
+        mid = (low + high) / 2.0
+        arc = 2.0 * mid * math.asin(min(1.0, chord / (2.0 * mid)))
+        if arc > length:
+            low = mid
+        else:
+            high = mid
+    return high
+
+
+def _cone_contact_area(m, seed, source):
+    """Area of the circular runner contact for a cone seed."""
+    if m.faces[seed].stype != "cone":
+        return None
+    edge = m.edge(seed, source)
+    for edge_id in edge.edge_ids:
+        item = m.topology_edges.get(edge_id)
+        if item is None:
+            continue
+        radius = item.circle_radius
+        if radius is None:
+            if item.closed:
+                radius = item.length / (2.0 * math.pi)
+            elif len(item.endpoints) == 2:
+                chord = math.dist(item.endpoints[0], item.endpoints[1])
+                radius = _arc_radius(chord, item.length)
+        if radius is not None:
+            return math.pi * float(radius) ** 2
+    return None
+
+
 class GateRule(Rule):
     """从流道的进胶边界扩散，到产品侧台阶或胶位面为止。"""
     name = "水口"
@@ -819,6 +977,10 @@ class GateRule(Rule):
             raise ValueError("水口种子最低点高于流道顶部")
         edge_min_z = self._shared_edge_min_z(m, src.id, seed)
         runner_radius = self._runner_radius(m, src, runner)
+        seed_area = m.area_of(seed)
+        cone_contact_area = _cone_contact_area(m, seed, src.id)
+        if cone_contact_area is not None:
+            seed_area = cone_contact_area
         bottom_gate = False
         if runner_radius is not None:
             clearance = (float(self.P.get("gate_seed_min_below_runner_radius_ratio", 0.20))
@@ -831,9 +993,15 @@ class GateRule(Rule):
                 tol, float(self.P.get("bottom_gate_z_radius_ratio", 0.25)) * runner_radius)
             if edge_min_z is not None:
                 bottom_gate = edge_min_z <= runner_zmin + bottom_tol
+        seed_face_angle = math.degrees(math.acos(min(1.0, abs(float(f.nz)))))
+        relax_bottom_gate = (
+            seed_face_angle <= float(self.P.get(
+                "bottom_gate_relax_max_face_angle_deg", 45.0))
+        )
         top_z_tolerance = tol
         outlet_plane_limit = None
-        relax_bottom_size = bottom_gate and bool(self.P.get("bottom_gate_relax_size", True))
+        relax_bottom_size = (bottom_gate and relax_bottom_gate
+                             and bool(self.P.get("bottom_gate_relax_size", True)))
         if runner_radius is not None:
             section_area = math.pi * runner_radius * runner_radius
             top_z_tolerance = max(
@@ -841,7 +1009,7 @@ class GateRule(Rule):
             if relax_bottom_size:
                 area_limit = (float(self.P.get("bottom_gate_max_seed_area_section_ratio", 8.0))
                               * section_area)
-                if m.area_of(seed) > area_limit:
+                if seed_area > area_limit:
                     raise ValueError("底部水口种子面积超过放宽上限")
                 height = float(f.zmax - f.zmin)
                 height_limit = (float(self.P.get(
@@ -853,7 +1021,7 @@ class GateRule(Rule):
                 if height > height_limit + tol:
                     raise ValueError("底部水口种子高度超过流道直径允许范围")
             else:
-                if m.area_of(seed) > float(self.P.get("max_seed_area_section_ratio", 2.0)) * section_area:
+                if seed_area > float(self.P.get("max_seed_area_section_ratio", 2.0)) * section_area:
                     raise ValueError("水口种子面积大于流道截面允许范围")
                 width, depth = gate_section(f, direction / norm)
                 if width > float(self.P.get("max_width_radius_ratio", 2.0)) * runner_radius + tol:
@@ -864,7 +1032,9 @@ class GateRule(Rule):
                                   * section_area)
         direction /= norm
         runner_axis = self._runner_axis(m, src, runner)
-        skip_axis = bottom_gate and bool(self.P.get("bottom_gate_skip_axis", True))
+        skip_axis = ((bottom_gate and relax_bottom_gate
+                      and bool(self.P.get("bottom_gate_skip_axis", True)))
+                     or cone_contact_area is not None)
         if runner_axis is not None and not skip_axis:
             axis_limit = math.cos(math.radians(
                 float(self.P.get("runner_axis_tolerance_deg", 45.0))))
@@ -881,8 +1051,9 @@ class GateRule(Rule):
                "direction": direction, "side": side,
                "side_bounds": (float(lateral.min()) - margin, float(lateral.max()) + margin),
                "cone_faces": cone_faces,
-               "runner_zmax": runner_zmax, "runner_zmin": runner_zmin,
-               "runner_radius": runner_radius, "bottom_gate": bottom_gate,
+               "runner_zmax": seed_top_limit, "runner_zmin": runner_zmin,
+               "runner_radius": runner_radius,
+               "bottom_gate": bottom_gate and relax_bottom_gate,
                "runner_axis": runner_axis, "top_z_tolerance": top_z_tolerance,
                "outlet_plane_area_limit": outlet_plane_limit,
                "tol": tol, "session": session}
@@ -1220,6 +1391,11 @@ class GateRule(Rule):
             top_limit = ctx["runner_zmax"] + max(
                 ctx["tol"],
                 float(self.P.get("bottom_gate_top_radius_ratio", 0.25)) * ctx["runner_radius"])
+        elif ctx.get("runner_radius") is not None:
+            steep_angle = math.degrees(math.acos(min(1.0, abs(float(t.nz)))))
+            if steep_angle > float(self.P.get("steep_face_top_angle_deg", 45.0)):
+                top_limit = ctx["runner_zmax"] + float(
+                    self.P.get("steep_face_top_radius_ratio", 0.10)) * ctx["runner_radius"]
         if (ctx.get("runner_radius") is not None
                 and t.id != ctx["seed"] and t.id not in ctx["cone_faces"]
                 and t.zmax >= top_limit):

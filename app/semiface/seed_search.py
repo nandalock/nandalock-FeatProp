@@ -5,8 +5,19 @@ import math
 
 import numpy as np
 
+from .features import runner_body
 from .geometry import Model
 from .runner_groove import seed_section
+
+
+def find_runner_start(m: Model, params: dict, labels=None) -> int:
+    """Locate one runner body face for the automatic seed-search button."""
+    labels = labels or {}
+    candidates = [f for f in m.faces.values()
+                  if f.id not in labels and runner_body(f, params)]
+    if not candidates:
+        raise ValueError("没有找到可用流道起始面，请手动点击一个流道面")
+    return int(max(candidates, key=lambda f: (f.area, -f.id)).id)
 
 
 def _bbox_spans(face) -> tuple[float, float]:
@@ -14,9 +25,10 @@ def _bbox_spans(face) -> tuple[float, float]:
     return float(min(spans[0], spans[1])), float(spans[2])
 
 
-def _close(a: float, b: float, ratio: float, absolute: float) -> bool:
-    return abs(float(a) - float(b)) <= max(float(absolute),
-                                           float(ratio) * max(abs(float(a)), abs(float(b))))
+def _close(value: float, reference: float, ratio: float, absolute: float) -> bool:
+    """候选与参考值的差是否在 max(绝对容差, 参考值×相对容差) 内。"""
+    return abs(float(value) - float(reference)) <= max(
+        float(absolute), float(ratio) * abs(float(reference)))
 
 
 def _params(m: Model, face, params: dict):

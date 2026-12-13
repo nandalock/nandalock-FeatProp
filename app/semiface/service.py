@@ -15,8 +15,9 @@ from pydantic import BaseModel
 
 from . import load_params
 from .model_cache import PreparedModels
-from .seed_search import find_runner_seeds
+from .seed_search import find_runner_seeds, find_runner_start
 from .session import Session, _jsonable
+from .tiger_search import find_tiger_seeds, find_tiger_start
 
 app = FastAPI(title="SemiFace 半自动面标注服务", version="0.1.0")
 SESSIONS: dict[str, Session] = {}
@@ -67,6 +68,10 @@ class GlobalRunnerExpandReq(BaseModel):
 
 class GlobalGateExpandReq(BaseModel):
     seed_faces: list[int] = []
+
+
+class AutoSeedReq(BaseModel):
+    feature_type: str
 
 
 class ExportReq(BaseModel):
@@ -130,6 +135,29 @@ def runner_seeds(mid: str, req: SeedSearchReq):
                  req.include_labeled)
 
 
+@app.post("/models/{mid}/tiger/seeds")
+def tiger_seeds(mid: str, req: SeedSearchReq):
+    s = _s(mid)
+    return _call(find_tiger_seeds, s.m, req.seed_face, s.params, s.labels,
+                 s.text_groups)
+
+
+@app.post("/models/{mid}/seeds/auto")
+def auto_seeds(mid: str, req: AutoSeedReq):
+    s = _s(mid)
+    if req.feature_type == "流道":
+        seed = find_runner_start(s.m, s.params, s.labels)
+        result = find_runner_seeds(s.m, seed, s.params, s.labels)
+    elif req.feature_type == "虎口":
+        seed = find_tiger_start(s.m, s.params, s.labels, s.text_groups)
+        result = find_tiger_seeds(s.m, seed, s.params, s.labels, s.text_groups)
+    else:
+        raise HTTPException(400, f"不支持自动定位起始面的类型：{req.feature_type}")
+    result["auto_seed"] = seed
+    result["feature_type"] = req.feature_type
+    return _ok(result)
+
+
 @app.get("/models/{mid}/global")
 def global_state(mid: str):
     return _ok(_s(mid).global_state())
@@ -148,6 +176,21 @@ def confirm_global_runners(mid: str):
 @app.post("/models/{mid}/global/runners/discard")
 def discard_global_runners(mid: str):
     return _call(_s(mid).discard_global_runners)
+
+
+@app.post("/models/{mid}/global/tigers/expand")
+def expand_global_tigers(mid: str, req: GlobalRunnerExpandReq):
+    return _call(_s(mid).expand_global_tigers, req.seed_face, req.seeds)
+
+
+@app.post("/models/{mid}/global/tigers/confirm")
+def confirm_global_tigers(mid: str):
+    return _call(_s(mid).confirm_global_tigers)
+
+
+@app.post("/models/{mid}/global/tigers/discard")
+def discard_global_tigers(mid: str):
+    return _call(_s(mid).discard_global_tigers)
 
 
 @app.post("/models/{mid}/global/gates/search")

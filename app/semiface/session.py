@@ -69,6 +69,7 @@ class Session:
         self._batch_seq = 0
         self.global_runner: dict | None = None
         self.global_gate: dict | None = None
+        self.global_tiger: dict | None = None
 
     @classmethod
     def open(cls, path: str, params: dict, operator: str = "") -> "Session":
@@ -332,6 +333,8 @@ class Session:
         d = self._need_draft()
         fs = self.faces()
         attrs = measure(self.m, d.ftype, d.result, fs, self.params)
+        vertical_faces = (sorted(attrs.get("vertical_wall_faces", ()))
+                          if d.ftype == "虎口" else [])
         attached_map = runner_attachments(d.result) if d.ftype == "流道" else {}
         passed = sorted(f for f in d.result.passed()
                         if f not in d.removed and f not in attached_map)
@@ -357,6 +360,7 @@ class Session:
                 "faces": fs, "passed_faces": passed, "context_faces": context,
                 "attached_faces": attached,
                 "attached_roles": {str(f): attached_map[f].get("role") for f in attached},
+                "vertical_faces": vertical_faces,
                 "seed_only": seed_only, "warnings": warnings,
                 "paint_faces": paint,
                 "attributes": attrs, "gate_errors": quality_gate(self.m, d.ftype, attrs),
@@ -769,8 +773,138 @@ class Session:
             "errors": _jsonable(g.get("errors") or []),
         }
 
+    def _global_tiger_view(self) -> dict:
+        g = self.global_tiger
+        if g is None:
+            return {"status": "none", "groups": []}
+        groups = [{k: v for k, v in group.items() if k != "result"}
+                  for group in g["groups"]]
+        faces = sorted({f for group in groups for f in group["faces"]})
+        passed = sorted({f for group in groups for f in group["passed_faces"]})
+        return {
+            "status": g["status"],
+            "manual_seed": g["manual_seed"],
+            "seed_faces": list(g["seed_faces"]),
+            "groups": _jsonable(groups),
+            "group_count": len(groups),
+            "faces": faces,
+            "passed_faces": passed,
+            "paint_faces": sorted(set(faces) | set(passed)),
+            "errors": _jsonable(g.get("errors") or []),
+        }
+
     def global_state(self) -> dict:
-        return {"runner": self._global_runner_view(), "gate": self._global_gate_view()}
+        return {"runner": self._global_runner_view(),
+                "gate": self._global_gate_view(),
+                "tiger": self._global_tiger_view()}
+
+    def expand_global_tigers(self, manual_seed: int, seeds=()) -> dict:
+        """Queue-expand tiger seeds; earlier tiger faces become barriers."""
+        if self.draft is not None:
+            raise ValueError("当前还有草稿未确认，不能执行虎口队列扩散")
+        if self.batch:
+            raise ValueError("当前还有批量草稿未处理")
+        if self.global_tiger is not None:
+            raise ValueError("已有虎口队列结果，请先确认或放弃")
+        if manual_seed not in self.m.faces:
+            raise ValueError(f"面号不存在：{manual_seed}")
+        if manual_seed in self.labels:
+            raise ValueError(f"该面已标注为「{self.labels[manual_seed]}」")
+
+        candidates = [int(s) for s in seeds if int(s) in self.m.faces]
+        if not candidates:
+            from .tiger_search import find_tiger_seeds
+            found = find_tiger_seeds(self.m, manual_seed, self.params,
+                                     self.labels, self.text_groups)
+            candidates = [int(item["face"]) for item in found["candidates"]]
+        ordered = [manual_seed]
+        for seed in candidates:
+            if seed != manual_seed and seed not in ordered:
+                ordered.append(seed)
+        ordered = ordered[:1] + sorted(ordered[1:],
+                                       key=lambda s: (-self.m.area_of(s), s))
+
+        labels = dict(self.labels)
+        reserved: set[int] = set()
+        consumed: set[int] = set()
+        groups: list[dict] = []
+        errors: list[dict] = []
+        for seed in ordered:
+            if seed in labels or seed in reserved or seed in consumed:
+                continue
+            try:
+                result = self._grow_with_labels("虎口", seed, labels)
+            except ValueError as exc:
+                errors.append({"seed_face": seed, "message": str(exc)})
+                continue
+            faces = sorted(result.faces())
+            passed = sorted(result.passed())
+            # 与流道队列一致：穿越面只上色，不作为后续种子的屏障。
+            occupied = set(faces)
+            overlap = occupied & reserved
+            if overlap:
+                errors.append({
+                    "seed_face": seed,
+                    "message": "与已扩展虎口重叠：" +
+                               ", ".join(str(f) for f in sorted(overlap)[:10]),
+                })
+                continue
+            consumed.update(s for s in ordered if s in occupied)
+            reserved.update(occupied)
+            labels.update({f: "虎口" for f in occupied})
+            attrs = measure(self.m, "虎口", result, faces, self.params)
+            groups.append({
+                "group_id": f"GT-{len(groups) + 1:03d}",
+                "start_seed": seed,
+                "consumed_seeds": sorted(s for s in ordered if s in occupied),
+                "faces": faces,
+                "passed_faces": passed,
+                "paint_faces": sorted(set(faces) | set(passed)),
+                "attributes": attrs,
+                "gate_errors": quality_gate(self.m, "虎口", attrs),
+                "result": result,
+            })
+        if not groups:
+            detail = errors[0]["message"] if errors else "没有可用种子"
+            raise ValueError("没有可扩展的虎口：" + detail)
+        self.global_tiger = {
+            "status": "preview", "manual_seed": manual_seed,
+            "seed_faces": ordered, "groups": groups, "errors": errors,
+        }
+        return self._global_tiger_view()
+
+    def confirm_global_tigers(self) -> dict:
+        g = self.global_tiger
+        if g is None or g["status"] != "preview":
+            raise ValueError("没有待确认的虎口队列预览")
+        blocked = [{"group_id": group["group_id"],
+                    "seed_face": group["start_seed"],
+                    "gate_errors": group["gate_errors"]}
+                   for group in g["groups"] if group["gate_errors"]]
+        if blocked:
+            return {"status": "blocked", "groups": blocked,
+                    "global": self._global_tiger_view()}
+        records = []
+        for group in g["groups"]:
+            rec = self._make_record(
+                "虎口", group["faces"], group["paint_faces"],
+                group["start_seed"], group["result"], group["attributes"],
+                1, set(), set(), False, "人工确认(虎口队列)")
+            group["feature_id"] = rec["feature_id"]
+            records.append(rec)
+        g["status"] = "confirmed"
+        g["records"] = [{"feature_id": rec["feature_id"],
+                         "seed_face_id": rec["seed_face_id"]}
+                        for rec in records]
+        result = {"status": "saved", "records": records,
+                  "global": self._global_tiger_view()}
+        # 虎口队列没有后续阶段；释放队列，允许继续搜索并扩散下一批虎口。
+        self.global_tiger = None
+        return result
+
+    def discard_global_tigers(self) -> dict:
+        self.global_tiger = None
+        return {"status": "discarded"}
 
     def _global_gate_candidates(self, groups, labels: dict[int, str]) -> list[dict]:
         """Scan the final runner networks; dedupe gate seeds by face."""
@@ -1096,6 +1230,9 @@ class Session:
                "type_changed": type_changed, "layer": ftype,
                "color": self.params["layer_colors"].get(ftype)}
         self.records[fid] = rec
+        if ftype == "虎口":
+            rec["vertical_face_ids"] = sorted(
+                set(attrs.get("vertical_wall_faces", ())) & set(paint_faces))
         if ftype == "流道":
             rec["bridged_hole_face_ids"] = bridge_faces
             rec["attached_runner_face_ids"] = attached
@@ -1262,7 +1399,19 @@ class Session:
         for f, t in self.labels.items():
             layers.setdefault(t, set()).add(f)
         for k in ("平坦面", "浅滩面", "陡峭面", "垂直面", "倒角"):
-            layers.setdefault(k, list(self.slope[k]))
+            faces = layers.setdefault(k, set())
+            if not isinstance(faces, set):
+                faces = set(faces)
+                layers[k] = faces
+            faces.update(self.slope[k])
+        for rec in self.records.values():
+            if rec.get("feature_type") != "虎口":
+                continue
+            vertical = set(rec.get("vertical_face_ids") or ())
+            if not vertical:
+                continue
+            layers.setdefault("虎口", set()).difference_update(vertical)
+            layers.setdefault("垂直面", set()).update(vertical)
         return {"model": self.m.path, "rule_version": self.params["rule_version"],
                 "params_version": self.params["params_version"],
                 "layers": {k: {"faces": sorted(v), "color": self.params["layer_colors"].get(k)} for k, v in layers.items()},

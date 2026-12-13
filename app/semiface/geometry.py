@@ -13,13 +13,15 @@ import numpy as np
 import OCP.collections as C
 from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Curve2d, BRepAdaptor_Surface
-from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing
+from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing, BRepBuilderAPI_Transform
+from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepClass import BRepClass_FaceClassifier
 from OCP.BRepGProp import BRepGProp, BRepGProp_Face
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.BRepTools import BRepTools
-from OCP.GeomAbs import (GeomAbs_BSplineSurface, GeomAbs_Cone, GeomAbs_Cylinder,
-                         GeomAbs_Plane, GeomAbs_Sphere, GeomAbs_Torus)
+from OCP.Bnd import Bnd_Box
+from OCP.GeomAbs import (GeomAbs_BSplineSurface, GeomAbs_Circle, GeomAbs_Cone,
+                         GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere, GeomAbs_Torus)
 from OCP.GProp import GProp_GProps
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.STEPControl import STEPControl_Reader
@@ -27,7 +29,7 @@ from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN, TopAbs_ON, TopAbs_RE
 from OCP.TopExp import TopExp, TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
-from OCP.gp import gp_Pnt, gp_Pnt2d, gp_Vec
+from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Pnt2d, gp_Trsf, gp_Vec
 
 from .hole_topology import HoleOpening, find_hole_openings
 from .patches import COPLANAR, SmallShell, build_small_shells
@@ -98,6 +100,8 @@ class TopologyEdge:
     length: float
     etype: str | None
     bend_deg: float | None
+    circle_radius: float | None = None
+    closed: bool = False
 
 
 @dataclass
@@ -122,6 +126,7 @@ class Model:
     face_boundary_edges: dict[int, tuple[int, ...]] = field(default_factory=dict)
     small_shells: dict[int, SmallShell] = field(default_factory=dict)
     topo_faces: dict[int, object] = field(default_factory=dict, repr=False)
+    orientation: dict = field(default_factory=dict)
 
     def edge(self, a: int, b: int) -> Edge:
         return self.edges[(min(a, b), max(a, b))]
@@ -237,8 +242,12 @@ def build_model(shape, params: dict, path: str = "") -> Model:
             a, b = anc
             info = _edge_info(e, topo_faces[a], topo_faces[b], edge_ori.get((ei, a)), gp)
         zmin = None
+        circle_radius = None
+        closed = len(ends) == 2 and ends[0].IsSame(ends[1])
         try:
             curve = BRepAdaptor_Curve(e)
+            if curve.GetType() == GeomAbs_Circle:
+                circle_radius = float(curve.Circle().Radius())
             if len(anc) == 2:
                 zmin = _edge_min_z(curve)
             length = info[2] if info else _edge_length(curve)
@@ -250,6 +259,7 @@ def build_model(shape, params: dict, path: str = "") -> Model:
             anc, tuple(vertices.Add(v) for v in ends),
             tuple(tuple(_v(BRep_Tool.Pnt_s(v))) for v in ends),
             length, info[0] if info else None, info[1] if info else None,
+            circle_radius, closed,
         )
         if info is None:
             continue
@@ -288,6 +298,62 @@ def build_model(shape, params: dict, path: str = "") -> Model:
     return m
 
 
+def _auto_orient(shape, params: dict):
+    """Flip an upside-down model so the machining face points to +Z.
+
+    The largest horizontal flat face is normally the back face of the block.
+    If it sits above the model Z center, the machining face is below and the
+    whole shape is rotated 180 degrees about the world X axis.
+    """
+    gp = params.get("geometry", {})
+    info = {"enabled": bool(gp.get("auto_orient", True)), "flipped": False}
+    if not info["enabled"]:
+        return shape, info
+    flat_nz = float(gp.get("auto_orient_flat_nz", 0.98))
+    z_tol = float(gp.get("auto_orient_z_tol", 0.5))
+    box = Bnd_Box()
+    BRepBndLib.Add_s(shape, box, False)
+    if box.IsVoid():
+        info["reason"] = "empty_shape"
+        return shape, info
+    zmin = float(box.CornerMin().Z())
+    zmax = float(box.CornerMax().Z())
+    center_z = 0.5 * (zmin + zmax)
+    best = None
+    index = 0
+    explorer = TopExp_Explorer(shape, TopAbs_FACE)
+    while explorer.More():
+        index += 1
+        face = TopoDS.Face(explorer.Current())
+        surf = BRepAdaptor_Surface(face)
+        if surf.GetType() == GeomAbs_Plane:
+            direction = surf.Plane().Axis().Direction()
+            if abs(float(direction.Z())) >= flat_nz:
+                props = GProp_GProps()
+                BRepGProp.SurfaceProperties_s(face, props)
+                area = float(props.Mass())
+                if best is None or area > best["area"]:
+                    best = {"face": index, "area": area,
+                            "z": float(_v(props.CentreOfMass())[2])}
+        explorer.Next()
+    info["model_center_z"] = center_z
+    if best is None:
+        info["reason"] = "no_horizontal_plane"
+        return shape, info
+    info.update({"flat_face": best["face"], "flat_area": best["area"],
+                 "flat_z": best["z"]})
+    if best["z"] > center_z + z_tol:
+        transform = gp_Trsf()
+        transform.SetRotation(
+            gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(1.0, 0.0, 0.0)), math.pi)
+        shape = BRepBuilderAPI_Transform(shape, transform, True).Shape()
+        info["flipped"] = True
+        info["reason"] = "largest_flat_above_center"
+    else:
+        info["reason"] = "largest_flat_not_above_center"
+    return shape, info
+
+
 def load_model(path: str, params: dict) -> Model:
     # Local import: step_names uses Face/Model only for type checking.
     from .step_names import attach_step_face_names, read_transferred_step_faces
@@ -304,8 +370,11 @@ def load_model(path: str, params: dict) -> Model:
         transfer_error = f"{type(exc).__name__}: {exc}"
     # _sew preserves the imported face indexes, including when it falls back.
     del reader
+    shape, orientation = _auto_orient(shape, params)
     m = build_model(shape, params, path)
+    m.orientation = orientation
     name_info = attach_step_face_names(m, path, transferred=transferred)
+    name_info["orientation"] = orientation
     if transfer_error:
         name_info["transfer_error"] = transfer_error
     return m

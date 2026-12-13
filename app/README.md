@@ -44,11 +44,15 @@ uvicorn semiface.service:app --host 127.0.0.1 --port 8765
 | POST | `/models/load` `{path, operator}` | 加载 STEP，返回模型号、坡度四类自动结果、刻字簇 | 打开模具 |
 | POST | `/models/{id}/reset` | 丢弃选面和记录，复用几何，返回新的空白会话号 | 重新选面 |
 | POST | `/models/{id}/runner/seeds` | 以一个圆柱流道面为参考，返回其他流道种子候选 | 批量找流道 |
+| POST | `/models/{id}/tiger/seeds` | 以一个平坦台面为参考，返回其他虎口候选种子 | 批量找虎口 |
+| POST | `/models/{id}/seeds/auto` | 按类型自动定位起始面并搜索对应种子 | 自动定位起始面 |
 | POST | `/models/{id}/global/runners/expand` | 人工种子加自动候选，一次扩展并预览全部流道 | 扩展流道 |
 | POST | `/models/{id}/global/runners/confirm` | 保存全部流道组 | 确认流道 |
 | POST | `/models/{id}/global/gates/search` | 从最终流道网络重新扫描水口种子 | 预览水口 |
 | POST | `/models/{id}/global/gates/expand` | 一次扩散全部水口种子 | 扩散水口 |
 | POST | `/models/{id}/global/gates/confirm` | 保存全部水口组 | 确认水口 |
+| POST | `/models/{id}/global/tigers/expand` | 人工种子加自动候选，逐个排队扩展虎口并预览 | 扩散虎口 |
+| POST | `/models/{id}/global/tigers/confirm` | 保存全部虎口组 | 确认虎口 |
 | GET | `/models/{id}/global` | 当前全局流道 / 水口状态 | 流程刷新 |
 | GET | `/models/{id}/faces` | 面表（类型、面积、质心、采样点、坡度类、标签） | 面号对照 |
 | GET | `/models/{id}/preview?seed_face=` | 只预览、不改草稿 | 选中未确认时 |

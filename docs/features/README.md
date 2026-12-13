@@ -29,6 +29,7 @@
 | 刻字 | [刻字.md](刻字.md) |
 | 面 ID / PowerMILL 名称 | [面ID与PowerMILL名称.md](面ID与PowerMILL名称.md) |
 | 拓扑封闭 | [拓扑封闭.md](拓扑封闭.md) |
+| 模型方向 | [模型方向.md](模型方向.md) |
 
 新增特征时，在本表追加一行，并新建 `docs/features/<特征名>.md`。
 

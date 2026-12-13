@@ -175,7 +175,8 @@ def low_runner_limits(model, sources, structural, passed=()):
 
 
 def grow_low_runner_faces(model, seeds, excluded, tol, ceilings=None, terminations=None,
-                          plane_stop_at_ceiling=False, terminal_at_ceiling=False):
+                          plane_stop_at_ceiling=False, terminal_at_ceiling=False,
+                          runner_radius=None, params=None):
     """Expand from lower contacts under local height limits.
 
     ``ceilings`` optionally supplies a per-seed limit taken from the groove's
@@ -185,6 +186,10 @@ def grow_low_runner_faces(model, seeds, excluded, tol, ceilings=None, terminatio
     ceiling, so the parting platform is not collected as a low-level face.
     ``terminal_at_ceiling`` keeps a top-level non-planar transition as the last
     low-level face of that path instead of expanding through it.
+
+    A steep side wall rooted below the ceiling may rise above it by a small
+    allowance, so runner side transitions are not cut off while unrelated
+    high parting faces remain blocked.
     """
     ceilings = ceilings or {}
     terminations = terminations or {}
@@ -211,8 +216,25 @@ def grow_low_runner_faces(model, seeds, excluded, tol, ceilings=None, terminatio
             visited.add(fid)
             face = model.faces[fid]
             top = _face_top_z(model, fid)
-            if face.outer_wall or face.zmax > ceiling + tol or top > ceiling + tol:
+            if face.outer_wall:
                 continue
+            if top > ceiling + tol:
+                steep_ok = False
+                if runner_radius is not None:
+                    rp = (params or {}).get("features", {}).get("流道", {})
+                    steep_angle = math.degrees(
+                        math.acos(min(1.0, abs(float(face.nz)))))
+                    steep_ok = (
+                        steep_angle > float(rp.get("low_level_steep_face_angle_deg", 45.0))
+                        and float(face.zmin) <= ceiling + tol
+                        and top <= ceiling + float(rp.get(
+                            "low_level_steep_ceiling_radius_ratio", 0.10)) * runner_radius + tol
+                        and float(face.area) <= float(rp.get(
+                            "low_level_steep_max_area_section_ratio", 0.50))
+                        * math.pi * runner_radius ** 2 + tol
+                    )
+                if not steep_ok:
+                    continue
             if (plane_stop_at_ceiling and face.stype == "plane"
                     and abs(top - ceiling) <= tol):
                 continue

@@ -170,15 +170,30 @@ def _pocket(m, faces, params):
 
 
 def _tiger(m, faces, params, ctx):
-    tops = [f for f in faces if up(m.faces[f], params) and not m.faces[f].fillet]
+    tops = [f for f in faces if m.faces[f].slope_class == "平坦面" and not m.faces[f].fillet]
     walls = [f for f in faces if f not in tops and not m.faces[f].fillet]
     angs = [wall_angle_to_horizontal(m.faces[f]) for f in walls]
     wall_set = set(walls)
     rings = sorted({s.id for f in walls for s in m.shells_for(f, WALL_RING) if set(s.faces) <= wall_set})
     zs = [m.faces[f].zmin for f in faces]
     top_z = max(m.faces[f].zmax for f in tops) if tops else None
+    center = (np.mean([m.faces[f].centroid for f in tops], axis=0)
+              if tops else np.zeros(3))
+    directions = set()
+    for f in walls:
+        vector = np.asarray(m.faces[f].centroid, dtype=float)[:2] - center[:2]
+        if float(np.linalg.norm(vector)) <= params["geometry"]["shell_distance_tol"]:
+            continue
+        axis = int(np.argmax(np.abs(vector)))
+        directions.add(("+X" if vector[axis] >= 0 else "-X") if axis == 0 else
+                       ("+Y" if vector[axis] >= 0 else "-Y"))
+    vertical = [f for f in walls if m.faces[f].slope_class == "垂直面"]
     return {"male": not ctx.get("female", False), "top_faces": tops, "wall_faces": walls, "wall_count": len(walls),
-            "wall_ring_ids": rings,
+            "wall_ring_ids": rings, "wall_directions": sorted(directions),
+            "wall_direction_count": len(directions),
+            "vertical_wall_faces": vertical,
+            "bottom_chamfer_faces": sorted(ctx.get("bottom_chamfer_faces", ())),
+            "bottom_fillet_faces": sorted(ctx.get("bottom_fillet_faces", ())),
             "height": _r((top_z - min(zs)) if top_z is not None else None),
             "side_wall_angle_min": _r(min(angs) if angs else None), "side_wall_angle_max": _r(max(angs) if angs else None),
             "top_area": _r(sum(m.faces[f].area for f in tops))}
@@ -356,8 +371,12 @@ def quality_gate(m, ftype, attrs) -> list[str]:
     elif ftype == "虎口":
         if not attrs.get("top_faces"):
             errs.append("缺台顶（或底面）")
-        if attrs.get("wall_count", 0) < 3 and not attrs.get("wall_ring_ids"):
-            errs.append(f"侧壁不足：需要顶＋≥3 个壁（当前 {attrs.get('wall_count', 0)} 个）")
+        if attrs.get("male", True):
+            if attrs.get("wall_count", 0) < 3 and not attrs.get("wall_ring_ids"):
+                errs.append(f"侧壁不足：需要顶＋≥3 个壁（当前 {attrs.get('wall_count', 0)} 个）")
+        elif attrs.get("wall_direction_count", 0) < 3:
+            errs.append(
+                f"凹虎口侧壁方向不足：需要至少 3 个方向（当前 {attrs.get('wall_direction_count', 0)} 个）")
     elif ftype == "孔":
         if attrs.get("section") == "多边形":
             if not attrs.get("wall_complete") or not attrs.get("bottom_complete"):
