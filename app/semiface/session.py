@@ -74,6 +74,7 @@ class Session:
         self.global_runner: dict | None = None
         self.global_gate: dict | None = None
         self.global_tiger: dict | None = None
+        self.global_slide: dict | None = None
 
     @classmethod
     def open(cls, path: str, params: dict, operator: str = "") -> "Session":
@@ -123,9 +124,16 @@ class Session:
                 continue
             if t in POCKET_TYPES:                        # 凹陷类：量完再定是坑位/镶件位/行位槽
                 sug = measure(self.m, t, r, r.faces(), self.params).get("suggested_type", t)
+                if sug == "行位槽":
+                    # 长条槽改由行位槽规则按运动方向/导向截面重新生长；
+                    # 失败（例如四周封闭的浅坑）则保留原凹陷类结果。
+                    try:
+                        r = self._grow("行位槽", seed)
+                    except ValueError:
+                        sug = t
                 r.feature_type = sug
-                fam = [sug] + [x for x in POCKET_TYPES if x != sug]
-                recs = [x for x in recs if x not in POCKET_TYPES]
+                fam = [sug] + [x for x in (*POCKET_TYPES, "行位槽") if x != sug]
+                recs = [x for x in recs if x not in POCKET_TYPES and x != "行位槽"]
                 recs = (fam + recs)[:3]
                 return sug, r, recs
             return t, r, recs
@@ -859,6 +867,26 @@ class Session:
             "errors": _jsonable(g.get("errors") or []),
         }
 
+    def _global_slide_view(self) -> dict:
+        g = self.global_slide
+        if g is None:
+            return {"status": "none", "groups": []}
+        groups = [{k: v for k, v in group.items() if k != "result"}
+                  for group in g["groups"]]
+        faces = sorted({f for group in groups for f in group["faces"]})
+        return {
+            "status": g["status"],
+            "manual_seed": g["manual_seed"],
+            "manual": g.get("manual", False),
+            "seed_faces": list(g["seed_faces"]),
+            "groups": _jsonable(groups),
+            "group_count": len(groups),
+            "faces": faces,
+            "passed_faces": [],
+            "paint_faces": faces,
+            "errors": _jsonable(g.get("errors") or []),
+        }
+
     def _global_gate_errors(self, result, faces, attrs):
         gate_errors = list(quality_gate(self.m, "水口", attrs))
         radius = result.ctx.get("runner_radius")
@@ -909,6 +937,7 @@ class Session:
             "tigers": ("虎口", self.global_tiger, self._global_tiger_view),
             "runners": ("流道", self.global_runner, self._global_runner_view),
             "gates": ("水口", self.global_gate, self._global_gate_view),
+            "slides": ("行位槽", self.global_slide, self._global_slide_view),
         }
         if kind not in choices:
             raise ValueError("不支持该扩散类型")
@@ -949,8 +978,8 @@ class Session:
             group["attributes"] = attrs
             gate = (self._global_gate_errors(result, faces, attrs)
                     if feature == "水口" else quality_gate(self.m, feature, attrs))
-            if feature == "虎口":
-                # 人工补面的虎口组：质量门只提示，不阻止确认。
+            if feature in ("虎口", "行位槽"):
+                # 人工补面的虎口/行位槽组：质量门只提示，不阻止确认。
                 manual_group = bool(preview.get("manual")) or bool(add)
                 group["gate_errors"] = [] if manual_group else gate
                 group["gate_warnings"] = gate if manual_group else []
@@ -970,7 +999,8 @@ class Session:
     def global_state(self) -> dict:
         return {"runner": self._global_runner_view(),
                 "gate": self._global_gate_view(),
-                "tiger": self._global_tiger_view()}
+                "tiger": self._global_tiger_view(),
+                "slide": self._global_slide_view()}
 
     def expand_global_tigers(self, manual_seed: int, seeds=(), manual: bool = False) -> dict:
         """Queue-expand tiger seeds; earlier tiger faces become barriers.
@@ -1085,6 +1115,118 @@ class Session:
 
     def discard_global_tigers(self) -> dict:
         self.global_tiger = None
+        return {"status": "discarded"}
+
+    def expand_global_slides(self, manual_seed: int, seeds=(), manual: bool = False) -> dict:
+        """按队列扩散行位槽；先扩散人工种子，再扩散相似槽。
+
+        manual=True 表示队列由工程师人工确认/增删，质量门只提示不拦截。
+        """
+        if self.draft is not None:
+            raise ValueError("当前还有草稿未确认，不能执行行位槽队列扩散")
+        if self.batch:
+            raise ValueError("当前还有批量草稿未处理")
+        if self.global_slide is not None:
+            raise ValueError("已有行位槽队列结果，请先确认或放弃")
+        if manual_seed not in self.m.faces:
+            raise ValueError(f"面号不存在：{manual_seed}")
+        if manual_seed in self.labels:
+            raise ValueError(f"该面已标注为「{self.labels[manual_seed]}」")
+
+        candidates = [int(s) for s in seeds if int(s) in self.m.faces]
+        if not candidates:
+            from .slide_search import find_slide_seeds
+            found = find_slide_seeds(self.m, manual_seed, self.params, self.labels)
+            candidates = [int(item["face"]) for item in found["candidates"]]
+        ordered = [manual_seed]
+        for seed in candidates:
+            if seed != manual_seed and seed not in ordered:
+                ordered.append(seed)
+        ordered = ordered[:1] + sorted(ordered[1:],
+                                       key=lambda s: (-float(self.m.faces[s].area), s))
+
+        labels = dict(self.labels)
+        reserved: set[int] = set()
+        consumed: set[int] = set()
+        groups: list[dict] = []
+        errors: list[dict] = []
+        for seed in ordered:
+            if seed in labels or seed in reserved or seed in consumed:
+                continue
+            try:
+                result = self._grow_with_labels("行位槽", seed, labels)
+            except ValueError as exc:
+                errors.append({"seed_face": seed, "message": str(exc)})
+                continue
+            faces = sorted(result.faces())
+            occupied = set(faces)
+            overlap = occupied & reserved
+            if overlap:
+                errors.append({
+                    "seed_face": seed,
+                    "message": "与已扩展行位槽重叠：" +
+                               ", ".join(str(f) for f in sorted(overlap)[:10]),
+                })
+                continue
+            consumed.update(s for s in ordered if s in occupied)
+            reserved.update(occupied)
+            labels.update({f: "行位槽" for f in occupied})
+            attrs = measure(self.m, "行位槽", result, faces, self.params)
+            gate = quality_gate(self.m, "行位槽", attrs)
+            groups.append({
+                "group_id": f"GS-{len(groups) + 1:03d}",
+                "start_seed": seed,
+                "consumed_seeds": sorted(s for s in ordered if s in occupied),
+                "faces": faces,
+                "passed_faces": [],
+                "paint_faces": faces,
+                "attributes": attrs,
+                "gate_errors": [] if manual else gate,
+                "gate_warnings": gate if manual else [],
+                "manual": manual,
+                "result": result,
+            })
+        if not groups:
+            detail = errors[0]["message"] if errors else "没有可用种子"
+            raise ValueError("没有可扩展的行位槽：" + detail)
+        self.global_slide = {
+            "status": "preview", "manual_seed": manual_seed, "manual": manual,
+            "seed_faces": ordered, "groups": groups, "errors": errors,
+        }
+        return self._global_slide_view()
+
+    def confirm_global_slides(self) -> dict:
+        g = self.global_slide
+        if g is None or g["status"] != "preview":
+            raise ValueError("没有待确认的行位槽队列预览")
+        blocked = [{"group_id": group["group_id"],
+                    "seed_face": group["start_seed"],
+                    "gate_errors": group["gate_errors"]}
+                   for group in g["groups"] if group["gate_errors"]]
+        if blocked:
+            return {"status": "blocked", "groups": blocked,
+                    "global": self._global_slide_view()}
+        records = []
+        for group in g["groups"]:
+            rec = self._make_record(
+                "行位槽", group["faces"], group["paint_faces"],
+                group["start_seed"], group["result"], group["attributes"],
+                1 + len(group.get("added", ())) + len(group.get("removed", ())),
+                group.get("added", ()), group.get("removed", ()), False,
+                "人工确认(行位槽队列)")
+            group["feature_id"] = rec["feature_id"]
+            records.append(rec)
+        g["status"] = "confirmed"
+        g["records"] = [{"feature_id": rec["feature_id"],
+                         "seed_face_id": rec["seed_face_id"]}
+                        for rec in records]
+        result = {"status": "saved", "records": records,
+                  "global": self._global_slide_view()}
+        self.global_slide = None
+        return result
+
+    def discard_global_slides(self) -> dict:
+        self.global_slide = None
         return {"status": "discarded"}
 
     def _global_gate_candidates(self, groups, labels: dict[int, str]) -> list[dict]:

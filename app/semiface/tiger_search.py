@@ -1,11 +1,4 @@
-"""Find tiger-mouth seed faces by local geometry scoring and symmetry.
-
-The search is intentionally loose in the first pass: area, Z, holes, wall
-fragmentation and symmetry are scoring dimensions rather than hard filters.
-Only outer walls, labeled/text faces and faces without any usable wall
-structure are excluded.  A candidate must still pass a local geometric
-validation before it enters the high-confidence queue.
-"""
+"""虎口种子搜索。按局部结构评分，限量试扩散，并独立识别同规格镜像对。"""
 from __future__ import annotations
 
 import copy
@@ -15,6 +8,8 @@ import numpy as np
 
 from .features import TigerRule, is_transition, wall_angle_to_horizontal
 from .geometry import Model
+from .grow import grow
+from .measure import measure, quality_gate
 
 
 class _LabelView:
@@ -206,17 +201,25 @@ def _direction_overlap(ref_dirs: list[str], cand_dirs: list[str]) -> float:
     return best
 
 
-def _wall_similarity(ref: dict, cand: dict, params: dict) -> float:
-    hp = params["features"]["虎口"]
-    weights = hp.get("seed_scoring", {}).get("weights", {})
-    angle_tol = float(hp.get("seed_scoring", {}).get("wall_angle_tolerance_deg", 10.0))
+def _wall_similarity(ref: dict, cand: dict) -> float:
+    # 保留方向和数量原有的 2:1 比例。角度只在拔模角项计一次。
     directions = _direction_overlap(ref["wall_directions"], cand["wall_directions"])
     count = _ratio(ref["wall_count"], cand["wall_count"])
-    if ref["wall_angle"] is None or cand["wall_angle"] is None:
-        angle = 0.0
-    else:
-        angle = max(0.0, 1.0 - abs(float(ref["wall_angle"]) - float(cand["wall_angle"])) / angle_tol)
-    return 0.5 * directions + 0.25 * count + 0.25 * angle
+    return (2 * directions + count) / 3
+
+
+def _size_confidence(ref: dict, cand: dict, cfg: dict) -> float:
+    """按原始参考面的尺度折算，配对仅影响结构分。"""
+    # 面积比开方后与长、宽、高同为线性比例。缺失的尺寸不作为零分项。
+    ratios = []
+    for key in ("area", "length", "width", "height"):
+        if ref[key] > 0 and cand[key] > 0:
+            ratio = _ratio(ref[key], cand[key])
+            ratios.append(math.sqrt(ratio) if key == "area" else ratio)
+    if not ratios:
+        return 0.0
+    exponent = max(0.0, float(cfg["size_confidence_exponent"]))
+    return (sum(ratios) / len(ratios)) ** exponent
 
 
 def _symmetry_score(center, predictions: list[dict], hp: dict) -> float:
@@ -248,7 +251,6 @@ def _score(ref: dict, cand: dict, params: dict, predictions: list[dict],
     hp = hp or params["features"]["虎口"]
     scoring = hp.get("seed_scoring", {})
     weights = scoring.get("weights", {})
-    z_tol = float(scoring.get("z_tolerance", 1.0))
     height_tol = float(scoring.get("height_tolerance", 2.0))
     edge_tol = float(scoring.get("edge_distance_tolerance", 20.0))
     lock_edge = float(hp.get("lock_edge_dist", 50.0))
@@ -263,19 +265,18 @@ def _score(ref: dict, cand: dict, params: dict, predictions: list[dict],
         edge_similarity *= 0.3
 
     sims = {
-        "wall_structure": _wall_similarity(ref, cand, params),
+        "wall_structure": _wall_similarity(ref, cand),
         "gender": 1.0 if ref["female"] is not None and cand["female"] == ref["female"] else 0.0,
         "symmetry": _symmetry_score(cand["center"], predictions, hp),
-        "base_z": _exp_similarity(ref["base_z"], cand["base_z"], z_tol),
         "height": (_exp_similarity(ref["height"], cand["height"], height_tol)
                    if cand["height"] > 0 else 0.0),
         "outline": outline,
         "draft_angle": _draft_similarity(ref, cand, params),
         "edge_position": edge_similarity,
     }
-    available = [key for key in weights if sims.get(key) is not None]
+    available = [key for key in weights if key != "base_z" and sims.get(key) is not None]
     total_weight = sum(float(weights[key]) for key in available)
-    details: dict[str, float] = {}
+    details: dict[str, float] = {"base_z": 0.0}
     if total_weight <= 0:
         return 0.0, details, []
     scale = 100.0 / total_weight
@@ -296,8 +297,6 @@ def _score(ref: dict, cand: dict, params: dict, predictions: list[dict],
         reasons.append("凹凸类型不一致")
     if sims["symmetry"] >= 0.8:
         reasons.append("对称位置匹配")
-    if sims["base_z"] >= 0.8:
-        reasons.append("Z 高度接近")
     if sims["height"] >= 0.8:
         reasons.append("特征高度接近")
     if area_ratio < 0.5:
@@ -351,7 +350,8 @@ def _predictions(ref: dict, high: list[dict], params: dict, center_xy,
         if sym.get("rotation_180", True):
             add("rotation_180", 2 * cx - x, 2 * cy - y, item["face"])
     if sym.get("rectangle_completion", True):
-        centers = [ref] + high
+        # 镜像和旋转适用全部已通过的候选，组合补点只取最靠前的几处。
+        centers = [ref] + high[:int(sym.get("rectangle_max_peers", 4))]
         for i in range(len(centers)):
             for j in range(i + 1, len(centers)):
                 for k in range(j + 1, len(centers)):
@@ -363,6 +363,65 @@ def _predictions(ref: dict, high: list[dict], params: dict, center_xy,
                     add("rectangle", ax + dx - bx, ay + dy - by, a["face"])
                     add("rectangle", bx + dx - ax, by + dy - ay, a["face"])
     return points
+
+
+def _probe(m, feature, params, view):
+    """复用正式扩散的结构测量，只持有本次搜索的局部结果。"""
+    rule = TigerRule(params)
+    seed = feature["face"]
+    try:
+        start, ctx = rule.normalize(m, seed, view)
+        result = grow(m, rule, start, ctx, view.labels, rule.passable)
+        faces = result.faces()
+        attrs = measure(m, "虎口", result, faces, params)
+        errors = quality_gate(m, "虎口", attrs)
+    except ValueError as exc:
+        return {"errors": [str(exc)]}
+    height = attrs.get("height") or 0.0
+    if height <= 0:
+        errors.append("试扩散未测得有效高度")
+    return {"errors": errors, "height": height, "faces": faces,
+            "wall_directions": attrs.get("wall_directions", []),
+            "wall_count": attrs.get("wall_count", 0)}
+
+
+def _pair_matches(verified, probes, params, hp, center_xy):
+    """在有限的合格候选内找独立镜像对。每个面只使用一组配对证据。"""
+    cfg = hp["seed_scoring"]
+    sym = cfg.get("symmetry", {})
+    if not sym.get("enabled", True):
+        return {}
+    min_ratio = float(cfg["pair_min_ratio"])
+    pairs = []
+    for i, a in enumerate(verified):
+        targets = _predictions(a, [], params, center_xy)
+        if not targets:
+            continue
+        for b in verified[i + 1:]:
+            x, y = a["face"], b["face"]
+            pa, pb = probes[x], probes[y]
+            if a["female"] != b["female"] or not set(pa["faces"]).isdisjoint(pb["faces"]):
+                continue
+            similarity = min(_ratio(a[k], b[k]) for k in ("area", "length", "width"))
+            similarity = min(similarity, _ratio(pa["height"], pb["height"]))
+            directions = _direction_overlap(pa["wall_directions"], pb["wall_directions"])
+            if (similarity < min_ratio
+                    or min(directions, _wall_similarity(a, b)) < cfg["pair_min_wall_similarity"]):
+                continue
+            # 只能使用这一对自身预测的位置，且两者不能位于同一侧的相邻小面。
+            diag = min(math.hypot(f["length"], f["width"]) for f in (a, b))
+            tol = max(float(sym["position_tolerance"]), diag * float(cfg["pair_position_ratio"]))
+            distances = [math.hypot(b["center"][0] - p["x"], b["center"][1] - p["y"])
+                         for p in targets
+                         if math.hypot(a["center"][0] - p["x"], a["center"][1] - p["y"]) > tol]
+            if not distances or min(distances) > tol:
+                continue
+            pairs.append((min(distances) / max(tol, 1e-9), -similarity, x, y))
+    matches = {}
+    for _, _, x, y in sorted(pairs):
+        if x not in matches and y not in matches:
+            matches[x], matches[y] = y, x
+    return matches
 
 
 def _candidate_record(feature: dict, score: float, details: dict,
@@ -421,11 +480,15 @@ def _candidate_record(feature: dict, score: float, details: dict,
     }
 
 
-def find_tiger_seeds(m: Model, seed_face: int, params: dict,
+def find_tiger_seeds(m: Model, seed_face: int | None, params: dict,
                      labels=None, text_groups=None) -> dict:
     """Score flat faces against the reference tiger; add symmetry candidates."""
     labels = labels or {}
     text_faces = {f for group in (text_groups or ()) for f in group}
+    view = _LabelView(labels)
+    cache = {}
+    if seed_face is None:
+        seed_face = _auto_start(m, params, view, text_faces, cache)
     if seed_face not in m.faces:
         raise ValueError(f"面号不存在：{seed_face}")
     seed = m.faces[seed_face]
@@ -435,8 +498,7 @@ def find_tiger_seeds(m: Model, seed_face: int, params: dict,
         raise ValueError("虎口参考面位于模具外壁")
 
     hp = copy.deepcopy(params["features"]["虎口"])
-    view = _LabelView(labels)
-    ref = _feature(m, seed_face, params, view)
+    ref = cache.get(seed_face) or _feature(m, seed_face, params, view)
     if ref["female"] is None:
         raise ValueError("虎口参考面局部无法判型")
     if ref["wall_count"] < 2:
@@ -456,43 +518,93 @@ def find_tiger_seeds(m: Model, seed_face: int, params: dict,
     for face in faces:
         if face == seed_face:
             continue
-        feature = _feature(m, face, params, view)
-        features[face] = feature
+        features[face] = cache.get(face) or _feature(m, face, params, view)
 
-    # First pass: score against reference symmetry only.
-    scored: dict[int, tuple[float, dict, list[str]]] = {}
-    for face, feature in features.items():
-        scored[face] = _score(ref, feature, params, predictions, hp)
-
-    auto = float(hp.get("seed_scoring", {}).get("auto_accept_score", 80.0))
-    review = float(hp.get("seed_scoring", {}).get("review_score", 60.0))
-    high = [features[face] for face in features
-            if scored[face][0] >= auto and _validate(features[face], params)[0]]
-    final_predictions = _predictions(ref, high, params, center_xy, (lo, hi))
-    if final_predictions:
-        predictions = final_predictions
-
-    # Second pass: re-score with predictions from all high-confidence seeds.
-    provisional: list[dict] = []
-    rejected: list[dict] = []
+    cfg = hp["seed_scoring"]
+    auto = float(cfg["auto_accept_score"])
+    review = float(cfg["review_score"])
+    min_area_ratio = float(cfg["min_auto_area_ratio"])
+    rejected, provisional = [], []
+    ranked = []
+    size_factors = {}
     for face, feature in features.items():
         score, details, reasons = _score(ref, feature, params, predictions, hp)
+        factor = size_factors[face] = _size_confidence(ref, feature, cfg)
         valid, why = _validate(feature, params)
         if not valid:
-            rejected.append({"face": face, "score": score,
+            rejected.append({"face": face, "score": round(score * factor, 1),
+                             "raw_score": score, "size_confidence": round(factor, 6),
+                             "score_details": details,
                              "reasons": reasons + [why]})
             continue
-        symmetry = _symmetry_score(feature["center"], predictions, hp)
-        source = "search+symmetry" if symmetry >= 0.8 else "search"
-        if score >= auto:
-            confidence = "high"
-        elif score >= review:
-            confidence = "review"
-        else:
-            rejected.append({"face": face, "score": score, "reasons": reasons})
+        ranked.append((score, face))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+
+    # 先廉价评分，再做有预算的局部试扩散。所有试算共用只读标签。
+    probes = {}
+    verified = []
+    high = []
+    for score, face in ranked:
+        if score < review - cfg["probe_margin"] or len(probes) >= cfg["probe_limit"]:
+            break
+        feature = features[face]
+        if feature["female"] != ref["female"] or feature["area"] < ref["area"] * min_area_ratio:
             continue
-        provisional.append(_candidate_record(feature, score, details, reasons,
-                                             confidence, source))
+        probe = probes[face] = _probe(m, feature, params, view)
+        if probe["errors"]:
+            continue
+        verified.append(feature)
+        if round(score * size_factors[face], 1) >= auto:
+            high.append(feature)
+
+    matches = _pair_matches(verified, probes, params, hp, center_xy)
+    predictions = _predictions(ref, high, params, center_xy, (lo, hi))
+    for _, face in ranked:
+        feature = features[face]
+        # 自身的镜像点不能当作自己的佐证。
+        targets = [p for p in predictions if p["source_face"] != face]
+        score, details, reasons = _score(ref, feature, params, targets, hp)
+        reference_score = score
+        symmetry = _symmetry_score(feature["center"], targets, hp)
+        source = "search+symmetry" if symmetry >= 0.8 else "search"
+        partner = matches.get(face)
+        probe = probes.get(face)
+        if partner is not None:
+            # 同规格的两处可以互为参考。配对分和原分取高，不叠加奖励分。
+            peer = dict(features[partner], height=probes[partner]["height"])
+            local = dict(feature, height=probe["height"])
+            pair_targets = _predictions(peer, [], params, center_xy)
+            paired, parts, evidence = _score(peer, local, params, pair_targets, hp)
+            if paired > score:
+                score, details, reasons = paired, parts, evidence
+                source = "pair+symmetry"
+            reasons.append(f"与面 {partner} 独立配对，原参考分 {reference_score}")
+        # 最终只乘一次。两块相似的小碎面互相配对也不能绕过尺寸折算。
+        factor = size_factors[face]
+        raw_score = score
+        score = round(raw_score * factor, 1)
+        extra = {"reference_score": reference_score, "paired_face": partner, "probe": probe,
+                 "raw_score": raw_score, "size_confidence": round(factor, 6)}
+        if score < raw_score:
+            reasons.append(f"结构分 {raw_score:.1f}，尺寸系数 {factor:.3f}，最终 {score:.1f} 分")
+        if feature["female"] != ref["female"]:
+            reasons.append("与参考虎口凹凸类型不同")
+        elif feature["area"] < ref["area"] * min_area_ratio:
+            reasons.append("相对参考面过小，不自动入队")
+        elif probe is None:
+            reasons.append("未进入本轮试扩散范围")
+        elif probe["errors"]:
+            reasons.extend(probe["errors"])
+        else:
+            reasons.append("试扩散结构完整")
+
+        if score < review or (probe is not None and probe["errors"]):
+            rejected.append({"face": face, "score": score, "score_details": details,
+                             "reasons": reasons, **extra})
+            continue
+        confidence = "high" if score >= auto and probe is not None else "review"
+        record = _candidate_record(feature, score, details, reasons, confidence, source)
+        provisional.append({**record, **extra})
 
     candidates = [item for item in provisional if item["confidence"] == "high"]
     pending = [item for item in provisional if item["confidence"] == "review"]
@@ -538,19 +650,26 @@ def find_tiger_seeds(m: Model, seed_face: int, params: dict,
     }
 
 
-def find_tiger_start(m: Model, params: dict, labels=None,
-                     text_groups=None) -> int:
-    """Locate one local tiger start face for the automatic seed-search button."""
-    labels = labels or {}
+def find_tiger_start(m: Model, params: dict, labels=None, text_groups=None) -> int:
     text_faces = {f for group in (text_groups or ()) for f in group}
-    view = _LabelView(labels)
-    faces = _flat_faces(m, params, labels, text_faces)
-    faces.sort(key=lambda face: (m.faces[face].area, face))
-    for face in faces[:200]:
-        feature = _feature(m, face, params, view)
-        if feature["female"] is None or feature["wall_count"] < 2:
+    return _auto_start(m, params, _LabelView(labels or {}), text_faces, {})
+
+
+def _auto_start(m, params, view, text_faces, cache):
+    faces = _flat_faces(m, params, view.labels, text_faces)
+    hp = params["features"]["虎口"]
+    # 优先检查靠外、有拔模角、侧壁完整的台面，避免从最小的碎面起步。
+    ranked = []
+    for face in faces:
+        feature = cache[face] = _feature(m, face, params, view)
+        if not _validate(feature, params)[0]:
             continue
-        if feature["height"] <= 0:
-            continue
-        return int(face)
+        draft = feature["draft_angle"]
+        preferred = (feature["distance_to_outer"] <= hp["lock_edge_dist"]
+                     and feature["height"] >= hp["lock_h_min"] and draft is not None
+                     and hp["lock_draft_min"] <= draft <= hp["lock_draft_max"])
+        ranked.append((not preferred, feature["wall_count"] < 3, -feature["area"], face, feature))
+    for *_, feature in sorted(ranked)[:int(hp["seed_scoring"]["probe_limit"])]:
+        if not _probe(m, feature, params, view)["errors"]:
+            return int(feature["face"])
     raise ValueError("没有找到可用的虎口起始面，请手动点击一个平坦台面或凹虎口底面")

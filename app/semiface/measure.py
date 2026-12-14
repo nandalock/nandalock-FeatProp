@@ -10,6 +10,7 @@ from .features import (GateRule, POCKET_TYPES, gate_section, hole_like,
                        runner_body, up, wall_angle_to_horizontal)
 from .patches import CONTINUOUS, WALL_RING
 from .runner_groove import runner_attachments
+from .slide_groove import analyze_slide
 
 
 def _r(x, n=3):
@@ -54,6 +55,8 @@ def measure(m, ftype, result, faces, params) -> dict:
     reasons = {f: result.reason.get(f, "") for f in faces}
     if ftype == "孔":
         a.update(_hole(m, result, faces, reasons))
+    elif ftype == "行位槽":
+        a.update(_slide(m, result, faces, params))
     elif ftype in POCKET_TYPES:
         a.update(_pocket(m, faces, params))
     elif ftype == "虎口":
@@ -167,6 +170,16 @@ def _pocket(m, faces, params):
             "opening_floor_ratio": _r(ratio), "floor_max_inscribed_diameter": _r(insc),
             "length": _r(length), "width": _r(width), "aspect": _r(aspect),
             "open_to_outer": neighbors_outer, "is_pit": pit, "pit_reason": why, "suggested_type": rec}
+
+
+def _slide(m, result, faces, params):
+    attrs = analyze_slide(m, result, faces, params)
+    sp = params["features"]["行位槽"]
+    attrs.setdefault("suggested_type", "行位槽")
+    attrs["max_face_count"] = int(sp.get("max_face_count", 200))
+    attrs["min_guide_walls"] = int(sp.get("min_guide_walls", 2))
+    attrs["aspect"] = _r((attrs.get("length") or 0.0) / (attrs.get("width") or 1.0), 4)
+    return attrs
 
 
 def _tiger(m, faces, params, ctx):
@@ -398,7 +411,24 @@ def quality_gate(m, ftype, attrs) -> list[str]:
     errs = []
     if not attrs:
         return ["特征没有任何面"]
-    if ftype in POCKET_TYPES:
+    if ftype == "行位槽":
+        if not attrs.get("floor_faces"):
+            errs.append("缺槽底/导向底面")
+        if attrs.get("wall_count", 0) < attrs.get("min_guide_walls", 2):
+            errs.append(f"导向侧壁不足：需要至少 {attrs.get('min_guide_walls', 2)} 个导向壁（当前 {attrs.get('wall_count', 0)} 个）")
+        if not attrs.get("motion_direction"):
+            errs.append("无法确定行位槽运动方向")
+        if attrs.get("section_consistent") is False:
+            errs.append(
+                f"截面不一致：宽度变异 {attrs.get('section_width_cv')}，高度变异 {attrs.get('section_height_cv')}，"
+                f"双侧壁比例 {attrs.get('section_wall_side_ratio')}")
+        if attrs.get("sliding_space_ok") is False:
+            detail = "槽口被端壁封住" if attrs.get("exit_blocked") else "内部截面大于槽口或存在横向阻挡"
+            errs.append(f"滑动空间不足：{detail}")
+        limit = attrs.get("max_face_count")
+        if limit and attrs.get("face_count", 0) > limit:
+            errs.append(f"行位槽面数异常：{attrs.get('face_count')} > {limit}")
+    elif ftype in POCKET_TYPES:
         if not attrs.get("floor_faces"):
             errs.append("缺底面")
         if attrs.get("wall_count", 0) < 3 and not attrs.get("closed_wall"):

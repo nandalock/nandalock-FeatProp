@@ -48,7 +48,8 @@ SemiFace\
 各特征的实际实现、扩散规则、质量门与修改约定见：
 
 - 索引：`docs/features/README.md`
-- 虎口：`docs/features/虎口.md`
+- [行位槽种子识别、相似搜索与扩散](docs/README-行位槽种子搜索与扩散.md)
+- [虎口种子搜索、独立配对与扩散](docs/features/虎口.md)
 - 面 ID / PowerMILL 名称：`docs/features/面ID与PowerMILL名称.md`
 - 拓扑封闭：`docs/features/拓扑封闭.md`
 

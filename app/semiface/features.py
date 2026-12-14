@@ -22,8 +22,10 @@ from .grow import grow
 from .patches import CONTINUOUS, COPLANAR, WALL_RING
 from .runner_groove import (grow_low_runner_faces, low_runner_limits, lower_runner_seeds,
                             recover_groove, runner_attachments, seed_section)
+from .slide_groove import build_frame, step_allowed
 
-POCKET_TYPES = ("坑位", "行位槽", "镶件位")
+POCKET_TYPES = ("坑位", "镶件位")
+SLIDE_TYPE = "行位槽"
 
 # v0.2 规则书 ②：20 个层名 + 辅助特征“孔”
 SLOPE_LAYERS = ("平坦面", "浅滩面", "陡峭面", "垂直面", "倒角")
@@ -1724,9 +1726,42 @@ class PartingRule(Rule):
         return "in", "COMPLEMENT"
 
 
+# ------------------------------------------------------------------ 行位槽
+class SlideGrooveRule(Rule):
+    """行位槽：导向面 + 成对侧壁 + 运动方向 + 截面一致性。
+
+    种子可以是槽底、任一级侧壁、台阶、端壁或圆角；归一化会先找槽底，
+    再以槽底为锚点重算同一套坐标系，保证同一槽从不同种子得到相同结果。
+    槽内面按包络和法向分类吸收；槽口端倒角、顶部过渡、孔壁不纳入。
+    """
+    name = "行位槽"
+
+    def normalize(self, m, seed, session):
+        f = m.faces[seed]
+        if f.outer_wall:
+            raise ValueError("种子面位于模具外壁，不能作为行位槽种子")
+        frame = build_frame(m, seed, self.params, getattr(session, "labels", {}))
+        start = {seed}
+        try:
+            start.update(m.shell_component(seed, COPLANAR))
+        except Exception:
+            pass
+        accepted = []
+        for fid in sorted(start):
+            if fid not in m.faces:
+                continue
+            mode, _ = step_allowed(m, fid, frame, self.params)
+            if fid == seed or mode == "in":
+                accepted.append(fid)
+        return accepted, {"seed": seed, "slide_frame": frame}
+
+    def step(self, m, frm, to, e, ctx, frm_mode):
+        return step_allowed(m, to, ctx["slide_frame"], self.params)
+
+
 RULES = {
     "孔": HoleRule, "刻字": TextRule,
-    "坑位": PocketRule, "行位槽": PocketRule, "镶件位": PocketRule,
+    "坑位": PocketRule, "行位槽": SlideGrooveRule, "镶件位": PocketRule,
     "虎口": TigerRule, "流道": RunnerRule, "水口": GateRule,
     "胶位面": GlueRule,
     "碰穿面": PenetrationRule, "枕位面": PillowRule,
@@ -1877,14 +1912,14 @@ def recommend(m: Model, seed: int, params, session) -> list[str]:
     tiger = TigerRule(params)
     if up(f, params) and et:
         if et.count("concave") > et.count("convex"):
-            recs += list(POCKET_TYPES)
+            recs += list(POCKET_TYPES) + [SLIDE_TYPE]
         elif tiger.is_flat_top(m, f) and tiger.walls_near(m, seed):
             recs.append("虎口")
     elif not up(f, params):
         big = tiger.P["large_flat_area_ratio"] * m.total_area
         if any(m.edge(seed, n).etype == "concave" and up(m.faces[n], params) and m.area_of(n) < big
                for n in m.neighbors(seed)):
-            recs += list(POCKET_TYPES)
+            recs += list(POCKET_TYPES) + [SLIDE_TYPE]
     recs.append("胶位面")
     seen, out = set(), []
     for r in recs:

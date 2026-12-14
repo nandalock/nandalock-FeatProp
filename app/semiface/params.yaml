@@ -2,8 +2,8 @@
 # 单位：mm / 度。拔模方向默认 +Z。
 # 所有阈值改这里，不改代码；每次改动请递增 params_version。
 # v0.2：按《Kimi-半自动标注种子规则_v0_2.xlsx》对齐层名、阈值与穿越规则。
-params_version: "0.4.39"
-rule_version: "v0.6.62"
+params_version: "0.4.43"
+rule_version: "v0.7.3"
 
 pull_direction: [0, 0, 1]
 
@@ -50,7 +50,121 @@ features:
     floor_band_ratio: 0.3      # 底面识别：zmax ≤ 区域 zmin + 深度×此比例
   镶件位: {}
   行位槽:
-    min_aspect: 2.5            # 长宽比 ≥ 此值推荐为行位槽
+    min_aspect: 2.5            # 盲槽兜底/推荐：槽口长宽比 ≥ 此值
+    # ---- 框架推断 ----
+    local_patch_hops: 4        # 从种子/槽底向外搜索的拓扑层数
+    patch_max_face_area_ratio: 0.075  # 局部搜索排除面积 ≥ 全模×此比例的大面（分型面）
+    patch_max_faces: 1200      # 局部搜索面数上限
+    patch_radius_min: 20.0     # 局部搜索最小空间半径 mm
+    patch_radius_factor: 1.0   # 空间半径 / 种子一圈包围盒对角线
+    axis_patch_hops: 2         # 运动轴候选评分使用的拓扑层数
+    boundary_scale_model_ratio: 0.03  # 槽口边界距离衰减尺度 / 模型包围盒对角线
+    blind_axis_penalty: 25.0   # 有侧向开口候选时，顶部装拆方向的扣分
+    blocked_axis_penalty: 30.0 # 候选轴两端都被横墙夹住时的扣分
+    blocker_min_area_ratio: 0.05  # 判定“横墙夹住”的最小端部面积 / 侧壁面积
+    axis_extent_weight: 12.0   # 沿候选轴长度的加分权重
+    boundary_through_scale: 0.5  # 两端开放时边界距离分数的折减
+    axis_scoring:
+      boundary_weight: 35.0
+      pair_base: 15.0
+      pair_score_cap: 10.0
+      pair_score_scale: 0.5
+      end_weight: 8.0
+      open_near_bonus: 10.0
+      far_end_bonus: 5.0
+      open_near_pair_ratio: 0.12
+      far_end_pair_ratio: 0.12
+      no_end_pair_ratio: 0.05
+      blocker_band_extent_ratio: 0.15
+      end_near_ratio: 1.5
+      end_far_pair_ratio: 0.12
+      confidence_divisor: 80.0
+    axis_candidate:
+      cluster_deg: 5.0         # 候选轴方向聚类角
+      cross_max_faces: 48      # 参与法向叉积的最大面数
+      hop_weight: 0.35         # 第二层以外面在候选轴评分中的权重
+      elongation_min: 1.30     # 面内长轴候选的最小细长比
+    pair_scoring:
+      bilateral: 3.0
+      inside: 2.0
+      membership: 3.0
+      span: 4.0
+      area_log: 0.5
+      separation_log: 0.2
+      near: 6.0
+      seed_wall_bonus: 4.0
+      seed_wall_penalty: 3.0
+      seed_perp_bonus: 3.0
+      seed_parallel_penalty: 4.0
+    area_cap_median_factor: 8.0
+    guide_normal_axis_tol: 0.50
+    blind_axis_parallel_min: 0.80
+    hole_cone_axis_tol: 0.80
+    end_band_span_ratio: 0.12
+    closed_top_area_ratio: 0.05
+    normal_cluster_deg: 15.0   # 侧壁法向聚类角
+    face_in_section_tol: 0.35  # |n·D| ≤ 此值视为截面内导向面
+    wall_broad_d_tol: 0.80     # 宽导向面/圆角侧壁允许的 |n·D| 上限
+    wall_n_b_max: 0.90         # 导向侧壁 |n·B| 上限（排除槽底/台阶）
+    wall_normal_axis_min: 0.80 # 纯侧壁的 |n·A| 下限
+    wall_area_ratio: 0.20      # 侧壁面积 ≥ 最大导向壁面积×此比例（排除槽口倒角）
+    wall_min_area: 2.0         # 参与框架推断的导向面最小面积 mm²
+    pair_max_hops: 3           # 种子到两侧导向壁的最大拓扑层数
+    pair_inside_margin_ratio: 0.05  # 种子须落在两侧壁之间，两侧各留宽度×此比例
+    pair_min_separation: 0.5   # 成对侧壁最小间距 mm
+    pair_min_span_overlap: 0.20  # 成对侧壁在运动方向的覆盖重叠下限
+    pair_near_scale_ratio: 0.5   # 侧壁就近评分衰减尺度 / 种子包围盒对角线
+    pair_cluster_area_ratio: 0.50  # 同法向侧壁簇内面积 ≥ 最大面×此比例
+    floor_lateral_tol: 0.50    # 槽底候选 |n·A| 上限
+    seed_wall_elongation_min: 1.30  # 种子侧壁细长比下限
+    seed_wall_pull_nz_max: 0.70     # 侧壁种子法向 |nz| 上限（槽底/台阶法向更朝 Z）
+    seed_wall_axis_min: 0.70        # 侧壁种子长轴与候选运动方向的平行度下限
+    # ---- 槽底与包络 ----
+    horizontal_n_tol: 0.90     # |n·B| ≥ 此值视为水平导向面/台阶
+    vertical_n_tol: 0.30       # |n·B| ≤ 此值视为竖直侧壁/端壁
+    floor_min_area_ratio: 0.05 # 槽底候选面积 ≥ 最大水平候选面积×此比例
+    floor_band: 0.50           # 同一槽底的高度带 mm
+    floor_below_min: 2.0       # 槽底允许低于导向壁端部的最小距离 mm
+    floor_below_height_ratio: 1.5  # 槽底允许低于导向壁端部的距离 / 导向壁高度
+    blind_min_aspect: 2.5      # 顶部开放盲槽的最小槽口长宽比（排除封闭坑位）
+    width_margin: 0.25         # 横向包络容差 mm
+    length_margin: 0.50        # 运动方向包络容差 mm
+    top_margin: 0.50           # 槽顶/开口高度容差 mm
+    hole_opening_depth: 2.00   # 槽底孔口倒角允许低于槽底的深度 mm
+    envelope_iterations: 8     # 包络迭代次数
+    # ---- 扩散 ----
+    transition_d_tol: 0.35     # 圆角/过渡面 |n·D| 上限
+    transition_width: 6.00     # 圆角/过渡面宽度（面积/最长边）上限 mm
+    slanted_wall_axis_min: 0.55  # 斜导向壁 |n·A| 下限
+    slanted_wall_nb_max: 0.90    # 斜导向壁 |n·B| 上限
+    end_wall_nd: 0.85          # 端壁法向与运动方向平行度下限
+    end_wall_inner_gap: 10.0   # 内端壁距包络端部的最大距离 mm
+    block_span_ratio: 0.80     # 整截面横墙的横向覆盖率
+    block_height_ratio: 0.50   # 整截面横墙的高度覆盖率
+    max_face_count: 200        # 单组行位槽面数上限
+    min_guide_walls: 2         # 质量门要求的最少导向壁数
+    step_level_tol: 0.50       # 台阶高度分层容差 mm
+    # ---- 截面一致性与滑动空间 ----
+    section_station_count: 9   # 沿运动方向的截面站数
+    section_band_ratio: 0.02   # 截面取样带 / 槽长
+    section_width_cv_max: 0.20 # 截面宽度变异系数上限
+    section_height_cv_max: 0.20  # 截面高度变异系数上限
+    section_wall_side_ratio: 0.80  # 出现双侧壁的截面比例下限
+    section_floor_tol: 1.00    # 各截面槽底高度差上限 mm
+    section_exit_band_ratio: 0.15  # 槽口截面取样长度 / 槽长
+    sliding_contain_ratio: 0.99    # 内部截面点须落入槽口截面凸包的比例
+    sliding_tolerance: 0.50    # 槽口凸包外扩容差 mm
+    # ---- 全局相似搜索 ----
+    search_floor_flatness: 0.01  # 自动搜索时样条槽底沿自身法向的最大厚度 mm
+    search_min_wall_height_ratio: 0.10  # 候选两侧壁的最小高度 / 参考槽首级台阶高度（无台阶用槽深）
+    search_min_area: 5.0       # 全局候选槽底最小面积 mm²
+    search_max_candidates: 80  # 全局候选槽底数量上限
+    search_max_floor_area_ratio: 0.01  # 候选槽底面积 / 全模面积上限（排除分型大面）
+    search_signature_tolerance: 0.30  # 截面尺寸相对差异上限
+    search_scoring:
+      auto_accept_score: 80.0
+      review_score: 60.0
+      weights: {axis_parallel: 20, width: 20, height: 20, step: 15, floor_area: 10, section: 10, walls: 5}
   虎口:
     side_wall_angle_to_horizontal: [70.0, 90.0]   # 侧壁与水平面夹角范围
     large_flat_area_ratio: 0.08  # 面积 ≥ 全模×此比例的平面不作台顶/凹虎口底面（防止把分型面当底面）
@@ -68,20 +182,25 @@ features:
     seed_scoring:
       enabled: true
       auto_accept_score: 80.0      # ≥ 此分数且局验通过，自动进入高置信度队列
-      review_score: 60.0           # 60~80 为待确认；<60 排除
-      z_tolerance: 1.0             # 台面 Z 相似度衰减 mm
+      review_score: 60.0           # 待确认线，按配对后的最终分数判断
+      probe_limit: 32             # 每次搜索最多试扩散的候选数
+      probe_margin: 5.0           # 待确认线以下可参与配对的分差
+      min_auto_area_ratio: 0.15   # 相对参考面的面积比下限，避免小碎面自动入队
+      pair_min_ratio: 0.75        # 配对双方的面积、长宽和实测高度各自的最小相似比
+      pair_position_ratio: 0.15   # 配对位置容差 / 较小底面对角线
+      pair_min_wall_similarity: 0.75
       height_tolerance: 2.0        # 特征高度相似度衰减 mm
       draft_tolerance_deg: 5.0     # 拔模角差异衰减 °
-      wall_angle_tolerance_deg: 10.0  # 侧壁角度差异衰减 °
+      size_confidence_exponent: 0.5  # 尺寸相似度的指数，越大折减越强，0 关闭折减
       edge_distance_tolerance: 20.0   # 到外边距离差异衰减 mm
       weights:
-        wall_structure: 25.0
-        gender: 15.0
-        symmetry: 20.0
-        base_z: 10.0
-        height: 10.0
+        wall_structure: 35.0
+        gender: 20.0
+        symmetry: 10.0
+        base_z: 0.0
+        height: 5.0
         outline: 10.0
-        draft_angle: 5.0
+        draft_angle: 15.0
         edge_position: 5.0
       symmetry:
         enabled: true
@@ -89,6 +208,7 @@ features:
         mirror_y: true
         rotation_180: true
         rectangle_completion: true
+        rectangle_max_peers: 4    # 矩形补点参与组合的高分候选上限，不限制种子数
         position_tolerance: 3.0    # 预测位置命中容差 mm
         search_radius_ratio: 1.5   # 局部搜索半径 / 参考面 bbox 对角线
     height:

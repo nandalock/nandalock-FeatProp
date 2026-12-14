@@ -12,6 +12,17 @@ def load_params(path: str | None = None) -> dict:
     if path:
         features = params.get("features", {})
         defaults = load_params()["features"]
+        # 外部旧参数文件可能没有局部试扩散和独立配对的参数。
+        if "虎口" in features:
+            tiger = features["虎口"]
+            for key in ("lock_edge_dist", "lock_h_min", "lock_draft_min", "lock_draft_max"):
+                tiger.setdefault(key, defaults["虎口"][key])
+            scoring = tiger.setdefault("seed_scoring", {})
+            for key, value in defaults["虎口"]["seed_scoring"].items():
+                if isinstance(value, dict):
+                    scoring[key] = {**value, **scoring.get(key, {})}
+                else:
+                    scoring.setdefault(key, value)
         for name, key in (("流道", "hole_to_runner_radius_ratio"),
                           ("流道", "profile_support_fraction"),
                           ("流道", "seed_min_wrap_deg"),

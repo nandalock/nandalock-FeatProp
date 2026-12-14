@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from dataclasses import asdict
 
@@ -17,11 +18,14 @@ from . import load_params
 from .model_cache import PreparedModels
 from .seed_search import find_runner_seeds, find_runner_start
 from .session import Session, _jsonable
-from .tiger_search import find_tiger_seeds, find_tiger_start
+from .slide_search import find_slide_seeds
+from .tiger_search import find_tiger_seeds
 
 app = FastAPI(title="SemiFace 半自动面标注服务", version="0.1.0")
 SESSIONS: dict[str, Session] = {}
 PREPARED_MODELS = PreparedModels(disk_cache=True)
+logging.getLogger("uvicorn.error").info("SemiFace default rule_version=%s",
+                                        load_params()["rule_version"])
 
 
 class LoadReq(BaseModel):
@@ -144,6 +148,12 @@ def tiger_seeds(mid: str, req: SeedSearchReq):
                  s.text_groups)
 
 
+@app.post("/models/{mid}/slide/seeds")
+def slide_seeds(mid: str, req: SeedSearchReq):
+    s = _s(mid)
+    return _call(find_slide_seeds, s.m, req.seed_face, s.params, s.labels)
+
+
 @app.post("/models/{mid}/seeds/auto")
 def auto_seeds(mid: str, req: AutoSeedReq):
     s = _s(mid)
@@ -151,8 +161,17 @@ def auto_seeds(mid: str, req: AutoSeedReq):
         seed = find_runner_start(s.m, s.params, s.labels)
         result = find_runner_seeds(s.m, seed, s.params, s.labels)
     elif req.feature_type == "虎口":
-        seed = find_tiger_start(s.m, s.params, s.labels, s.text_groups)
-        result = find_tiger_seeds(s.m, seed, s.params, s.labels, s.text_groups)
+        try:
+            result = find_tiger_seeds(s.m, None, s.params, s.labels, s.text_groups)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        seed = result["seed_face"]
+    elif req.feature_type == "行位槽":
+        try:
+            result = find_slide_seeds(s.m, None, s.params, s.labels)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        seed = result["reference"]["face"]
     else:
         raise HTTPException(400, f"不支持自动定位起始面的类型：{req.feature_type}")
     result["auto_seed"] = seed
@@ -199,6 +218,21 @@ def confirm_global_tigers(mid: str):
 @app.post("/models/{mid}/global/tigers/discard")
 def discard_global_tigers(mid: str):
     return _call(_s(mid).discard_global_tigers)
+
+
+@app.post("/models/{mid}/global/slides/expand")
+def expand_global_slides(mid: str, req: GlobalRunnerExpandReq):
+    return _call(_s(mid).expand_global_slides, req.seed_face, req.seeds, req.manual)
+
+
+@app.post("/models/{mid}/global/slides/confirm")
+def confirm_global_slides(mid: str):
+    return _call(_s(mid).confirm_global_slides)
+
+
+@app.post("/models/{mid}/global/slides/discard")
+def discard_global_slides(mid: str):
+    return _call(_s(mid).discard_global_slides)
 
 
 @app.post("/models/{mid}/global/gates/search")

@@ -68,6 +68,7 @@ docs/features/README.md
 当前已建文档：
 
 - [虎口](docs/features/虎口.md)
+- [行位槽](docs/features/行位槽.md)
 - [面 ID 与 PowerMILL 名称](docs/features/面ID与PowerMILL名称.md)
 - [拓扑封闭](docs/features/拓扑封闭.md)
 - [特征文档索引](docs/features/README.md)
@@ -88,6 +89,8 @@ docs/features/README.md
 - 虎口穿越面（`pass`）记录在 `passed_faces`，计入 `paint_faces`/导出层，但不进入 `faces`，也不参与质量门。
 - 被虎口轮廓围住的未标注面由 `enclosure.py` 找出来，放入 `context_faces`/`paint_faces`，同样不进入 `faces` 和质量门。
 - 流道确认后，水口候选进入 `pending_followups`；`POST /models/{id}/followups/grow_all` 一次性生成独立批量草稿，不占用单个 `draft`。批量结果通过 `/batch/{batch_id}/confirm`、`/batch/{batch_id}/discard`、`/batch/confirm_all` 处理；`discard` 永久跳过。
+- 行位槽种子可以是槽底、侧壁、台阶、端壁、圆角或槽底孔口锥面；归一化先找槽底，再以槽底为锚点重算，保证同一槽不同种子得到相同结果。
+- 行位槽队列通过 `/global/slides/expand|edit|confirm|discard` 处理；`manual=true` 时质量门只提示。确认后 `paint_face_ids` 追加到 PowerMill 组合 `行位槽`。
 
 ## 开发过程汇报（重要）
 
