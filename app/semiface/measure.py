@@ -57,6 +57,9 @@ def measure(m, ftype, result, faces, params) -> dict:
         a.update(_hole(m, result, faces, reasons))
     elif ftype == "行位槽":
         a.update(_slide(m, result, faces, params))
+    elif ftype == "镶件位" and "insert_plan" in result.ctx:
+        from .insert_pocket import describe
+        a.update(describe(m, result.ctx, faces, params))
     elif ftype in POCKET_TYPES:
         a.update(_pocket(m, faces, params))
     elif ftype == "虎口":
@@ -431,8 +434,11 @@ def quality_gate(m, ftype, attrs) -> list[str]:
     elif ftype in POCKET_TYPES:
         if not attrs.get("floor_faces"):
             errs.append("缺底面")
-        if attrs.get("wall_count", 0) < 3 and not attrs.get("closed_wall"):
-            errs.append(f"围壁不足：需要底面＋≥3 个围壁（当前 {attrs.get('wall_count', 0)} 个）")
+        if (attrs.get("wall_direction_count", attrs.get("wall_count", 0))
+                < attrs.get("min_wall_directions", 3) and not attrs.get("closed_wall")):
+            required = attrs.get("min_wall_directions", 3)
+            count = attrs.get("wall_direction_count", attrs.get("wall_count", 0))
+            errs.append(f"围壁不足：需要底面和至少 {required} 个围壁方向（当前 {count} 个）")
     elif ftype == "虎口":
         if not attrs.get("top_faces"):
             errs.append("缺台顶（或底面）")

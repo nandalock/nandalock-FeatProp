@@ -16,8 +16,8 @@
 | 水口 | [水口.md](水口.md) |
 | 孔 | [孔.md](孔.md) |
 | 坑位 | [坑位.md](坑位.md) |
-| 行位槽 | [行位槽.md](行位槽.md) |
-| 镶件位 | [镶件位.md](镶件位.md) |
+| 行位槽 | [规则摘要](行位槽.md) · [种子搜索与扩散指南](../README-行位槽种子搜索与扩散.md) |
+| 镶件位 | [规则摘要](镶件位.md) · [种子搜索与扩散指南](../README-镶件位种子搜索与扩散.md) |
 | 胶位面 | [胶位面.md](胶位面.md) |
 | 碰穿面 | [碰穿面.md](碰穿面.md) |
 | 枕位面 | [枕位面.md](枕位面.md) |
@@ -49,6 +49,7 @@
 | `app/semiface/patches.py` | 原始面共面组、连续曲面组、围壁环及口沿 |
 | `app/semiface/slide_groove.py` | 行位槽坐标系、包络、扩散判定、截面/滑动空间分析 |
 | `app/semiface/slide_search.py` | 行位槽全局相似搜索与自动起始面 |
+| `app/semiface/insert_pocket.py` | 镶件位支撑面、固定孔、分层轮廓、候选评分和虎口冲突处理 |
 | `app/semiface/measure.py` | 属性测量与 `quality_gate()` |
 | `app/semiface/session.py` | 草稿、确认、视图、推荐、全局队列 |
 | `app/semiface/step_names.py` | STEP 壳体名 → SemiFace 面 |

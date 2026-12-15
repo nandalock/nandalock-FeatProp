@@ -22,7 +22,7 @@ from .grow import grow
 from .patches import CONTINUOUS, COPLANAR, WALL_RING
 from .runner_groove import (grow_low_runner_faces, low_runner_limits, lower_runner_seeds,
                             recover_groove, runner_attachments, seed_section)
-from .slide_groove import build_frame, step_allowed
+from .slide_groove import slide_context, step_allowed
 
 POCKET_TYPES = ("坑位", "镶件位")
 SLIDE_TYPE = "行位槽"
@@ -1732,7 +1732,8 @@ class SlideGrooveRule(Rule):
 
     种子可以是槽底、任一级侧壁、台阶、端壁或圆角；归一化会先找槽底，
     再以槽底为锚点重算同一套坐标系，保证同一槽从不同种子得到相同结果。
-    槽内面按包络和法向分类吸收；槽口端倒角、顶部过渡、孔壁不纳入。
+    侧向槽先确定主体，再复核窄面和附属面。只有连接壁面和水平面的
+    倒角允许从支撑长边穿过。盲槽沿用装拆方向判据。
     """
     name = "行位槽"
 
@@ -1740,7 +1741,9 @@ class SlideGrooveRule(Rule):
         f = m.faces[seed]
         if f.outer_wall:
             raise ValueError("种子面位于模具外壁，不能作为行位槽种子")
-        frame = build_frame(m, seed, self.params, getattr(session, "labels", {}))
+        labels = getattr(session, "labels", {})
+        ctx = slide_context(m, seed, self.params, labels)
+        frame = ctx["slide_frame"]
         start = {seed}
         try:
             start.update(m.shell_component(seed, COPLANAR))
@@ -1750,18 +1753,61 @@ class SlideGrooveRule(Rule):
         for fid in sorted(start):
             if fid not in m.faces:
                 continue
-            mode, _ = step_allowed(m, fid, frame, self.params)
+            if "slide_plan" in ctx:
+                mode = ctx["slide_plan"].get(fid, ("reject",))[0]
+            else:
+                mode, _ = step_allowed(m, fid, frame, self.params)
             if fid == seed or mode == "in":
                 accepted.append(fid)
-        return accepted, {"seed": seed, "slide_frame": frame}
+        return accepted, ctx
 
     def step(self, m, frm, to, e, ctx, frm_mode):
-        return step_allowed(m, to, ctx["slide_frame"], self.params)
+        if "slide_plan" not in ctx:
+            return step_allowed(m, to, ctx["slide_frame"], self.params, frm)
+        # 按已验证的邻接关系回放，保留实际点击面、路径日志和标注屏障。
+        core = ctx["slide_core"]
+        bridges = ctx["slide_bridges"]
+        if frm not in core and (frm != ctx["seed"] or to not in core):
+            return "stop", "SLIDE_ATTACHMENT_STOP"
+        if (frm in bridges and to not in bridges[frm]) or (to in bridges and frm not in bridges[to]):
+            return "stop", "SLIDE_BRIDGE_STOP"
+        return ctx["slide_plan"].get(to, ("reject", "SLIDE_NO_SUPPORT"))
+
+
+class InsertPocketRule(Rule):
+    """有底镶件位只沿预搜索确认的安装轮廓生长。"""
+    name = "镶件位"
+
+    def normalize(self, m, seed, session):
+        from .insert_pocket import SeatSearch
+        search = SeatSearch(m, self.params, session.labels)
+        if search.flat(seed):
+            return [seed], search.build(seed)
+        # 兼容直接点击围壁。只回到能实际长至该壁的底面，优先深层。
+        nearby = set(m.neighbors(seed))
+        for n in list(nearby):
+            if n not in session.labels and search.is_strip(n):
+                nearby.update(m.neighbors(n))
+        for i in sorted(nearby, key=lambda n: (m.faces[n].zmin, n)):
+            if search.flat(i) and i not in session.labels and seed in search.links(i)[0]:
+                try:
+                    ctx = search.build(i)
+                except ValueError:
+                    continue
+                if seed in ctx["insert_plan"]:
+                    return [seed], ctx
+        raise ValueError("请点击镶件位平坦底面")
+
+    def step(self, m, frm, to, e, ctx, frm_mode):
+        if to in ctx["fixing"]:
+            return "stop", "INSERT_FIXING"
+        reason = ctx["insert_plan"].get(to)
+        return ("in", reason) if reason else ("stop", "INSERT_OUTSIDE")
 
 
 RULES = {
     "孔": HoleRule, "刻字": TextRule,
-    "坑位": PocketRule, "行位槽": SlideGrooveRule, "镶件位": PocketRule,
+    "坑位": PocketRule, "行位槽": SlideGrooveRule, "镶件位": InsertPocketRule,
     "虎口": TigerRule, "流道": RunnerRule, "水口": GateRule,
     "胶位面": GlueRule,
     "碰穿面": PenetrationRule, "枕位面": PillowRule,

@@ -2,8 +2,8 @@
 # 单位：mm / 度。拔模方向默认 +Z。
 # 所有阈值改这里，不改代码；每次改动请递增 params_version。
 # v0.2：按《Kimi-半自动标注种子规则_v0_2.xlsx》对齐层名、阈值与穿越规则。
-params_version: "0.4.43"
-rule_version: "v0.7.3"
+params_version: "0.4.47"
+rule_version: "v0.7.10"
 
 pull_direction: [0, 0, 1]
 
@@ -48,7 +48,22 @@ features:
     ratio_tol: 0.05            # 开口/底部面积比 > 1+ratio_tol 视为“>1”
     vertical_wall_tol_deg: 0.5 # 围壁与 Z 轴夹角 ≤ 此值视为垂直
     floor_band_ratio: 0.3      # 底面识别：zmax ≤ 区域 zmin + 深度×此比例
-  镶件位: {}
+  镶件位:
+    min_seed_area: 6.0          # mm²，仅自动搜索
+    max_floor_area_ratio: 0.08  # 排除整块分型面
+    wall_draft_deg: 20.0
+    bridge_width: 4.0           # 底圆角/倒角的最大投影过渡宽度 mm
+    max_step_ratio: 3.0         # 单台阶相对底面面积上限
+    max_faces: 180
+    min_roundness: 0.92         # 圆形预留标记 4πA/L²
+    max_fixing_area_ratio: 0.30
+    min_boundary_coverage: 0.85
+    min_wall_directions: 3
+    min_wall_separation_deg: 42.0
+    auto_score: 70
+    review_margin: 12
+    weights: {support: 30, opposed: 15, fixing: 35, steps: 15, repeated_fixing: 5}
+    tiger_weights: {opposed: 15, taper: 35, outer: 15, rim: 15}
   行位槽:
     min_aspect: 2.5            # 盲槽兜底/推荐：槽口长宽比 ≥ 此值
     # ---- 框架推断 ----
@@ -137,6 +152,14 @@ features:
     transition_width: 6.00     # 圆角/过渡面宽度（面积/最长边）上限 mm
     slanted_wall_axis_min: 0.55  # 斜导向壁 |n·A| 下限
     slanted_wall_nb_max: 0.90    # 斜导向壁 |n·B| 上限
+    chamfer_edge_ratio: 0.50   # 第二条支撑边长度 / 第一条支撑边长度下限
+    chamfer_min_bend_deg: 10.0 # 两条长边的折角均需远离相切与直角
+    chamfer_normal_deg: 8.0    # 带状倒角采样法向与平均法向的最大偏角
+    profile_stations: 5        # 窄壁与主体共同长度内的横截面数
+    profile_drift_ratio: 1.0   # 轮廓偏离容差 / 窄壁等效宽度
+    sweep_normal_tol_deg: 2.0  # 曲面各采样法向偏离垂直于滑动轴的最大角度
+    sweep_min_length_ratio: 0.25  # 沿滑动方向至少覆盖槽长的比例
+    sweep_stable_ratio: 0.60   # 连续相同截面占全部采样截面的最小比例
     end_wall_nd: 0.85          # 端壁法向与运动方向平行度下限
     end_wall_inner_gap: 10.0   # 内端壁距包络端部的最大距离 mm
     block_span_ratio: 0.80     # 整截面横墙的横向覆盖率
@@ -155,7 +178,7 @@ features:
     sliding_contain_ratio: 0.99    # 内部截面点须落入槽口截面凸包的比例
     sliding_tolerance: 0.50    # 槽口凸包外扩容差 mm
     # ---- 全局相似搜索 ----
-    search_floor_flatness: 0.01  # 自动搜索时样条槽底沿自身法向的最大厚度 mm
+    search_floor_flatness: 0.01  # 样条槽底沿自身法向的最大厚度 mm
     search_min_wall_height_ratio: 0.10  # 候选两侧壁的最小高度 / 参考槽首级台阶高度（无台阶用槽深）
     search_min_area: 5.0       # 全局候选槽底最小面积 mm²
     search_max_candidates: 80  # 全局候选槽底数量上限

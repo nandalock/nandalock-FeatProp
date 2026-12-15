@@ -1,7 +1,7 @@
 """行位槽几何：运动方向、导向截面、包络与截面一致性。
 
 这里不使用固定的 X/Y/Z 面号或尺寸。所有数值来自参数表和当前模型：
-法向协方差与面长轴确定运动方向，成对反向的侧壁确定横向，水平导向面确定
+优先用槽底和共边导向壁确定运动方向，成对反向的侧壁确定横向，水平导向面确定
 槽底，沿运动方向迭代扩展出包络，再用截面包含关系核对滑块能否从槽口退出。
 """
 from __future__ import annotations
@@ -30,6 +30,21 @@ def points_of(f) -> np.ndarray:
 
 def normal_of(f) -> np.ndarray:
     return unit(f.normal)
+
+
+def _flat_support(f, normal, tolerance: float) -> bool:
+    """搜索和手点共用平面度检查，兼容用样条表示的平面。"""
+    if f.stype == "plane":
+        return True
+    if f.stype in ("cone", "cylinder", "sphere", "torus"):
+        return False
+    pts = points_of(f)
+    if len(pts) < 3:
+        return False
+    offsets = pts @ normal
+    if len(f.samples):
+        offsets = np.concatenate((offsets, f.samples @ normal))
+    return float(np.ptp(offsets)) <= tolerance
 
 
 def _principal_axis(f) -> tuple[np.ndarray | None, float]:
@@ -72,10 +87,12 @@ def _bbox_distance(point: np.ndarray, bmin: np.ndarray, bmax: np.ndarray) -> flo
     return float(np.linalg.norm(delta))
 
 
-def build_local_patch(m: Model, seed: int, params: dict, labels, hops: int) -> dict[int, int]:
+def build_local_patch(m: Model, seed: int, params: dict, labels, hops: int, *,
+                      find_anchor: bool = False) -> dict[int, int]:
     """返回面号 → 拓扑层数。只用于规则推断，不参与最终标注。
 
-    用种子一圈面的包围盒对角线限制空间半径，避免沿分型大面跳到相邻行位槽。
+    建槽时用种子一圈面的包围盒对角线限制空间半径。反查槽底时小倒角的
+    邻域可能远小于槽深，仅限制共边层数和面数，再从候选底面反向证明连通。
     """
     sp = params["features"]["行位槽"]
     max_area = float(sp.get("patch_max_face_area_ratio", 0.005)) * m.total_area
@@ -111,8 +128,8 @@ def build_local_patch(m: Model, seed: int, params: dict, labels, hops: int) -> d
                 continue
             if hole_like(m, face, params):
                 continue
-            if _bbox_distance(seed_c, np.asarray(face.bbox_min, dtype=float),
-                              np.asarray(face.bbox_max, dtype=float)) > radius:
+            if not find_anchor and _bbox_distance(seed_c, np.asarray(face.bbox_min, dtype=float),
+                                                  np.asarray(face.bbox_max, dtype=float)) > radius:
                 continue
             dist[nb] = d + 1
             queue.append(nb)
@@ -982,7 +999,7 @@ def refine_blind_envelope(m: Model, patch: dict[int, int], pair: "WallPair | Non
 
 # ------------------------------------------------------------------ 出口方向
 def orient_exit(m: Model, seed: int, D: np.ndarray, A: np.ndarray, B: np.ndarray,
-                env: dict, patch: dict[int, int], params: dict):
+                env: dict, patch: dict[int, int], params: dict, *, direct_end=False):
     sp = params["features"]["行位槽"]
     d_lo, d_hi = env["d_min"], env["d_max"]
     mid = 0.5 * (d_lo + d_hi)
@@ -1014,7 +1031,11 @@ def orient_exit(m: Model, seed: int, D: np.ndarray, A: np.ndarray, B: np.ndarray
     source = "through_model_boundary"
     if inner_full and outer_full:
         raise ValueError("行位槽两端都有整截面端壁，没有可退出的槽口")
-    if inner_full or (inner and not outer):
+    if direct_end and not outer_full:
+        # 共边内端壁已把 D 指向出口，外围的局部面不再改变正负号。
+        sign = 1.0
+        source = "inner_end_wall"
+    elif inner_full or (inner and not outer):
         sign = 1.0
         source = "inner_end_wall"
     elif outer_full or (outer and not inner):
@@ -1025,8 +1046,11 @@ def orient_exit(m: Model, seed: int, D: np.ndarray, A: np.ndarray, B: np.ndarray
         sign = 1.0 if sum(x["area"] for x in inner) >= sum(x["area"] for x in outer) else -1.0
         source = "partial_end_wall"
     else:
-        hi_dist = float(np.asarray(m.bbox_max, dtype=float) @ D) - d_hi
-        lo_dist = d_lo - float(np.asarray(m.bbox_min, dtype=float) @ D)
+        # 没有端壁时比较沿正负 D 到模型包围盒的距离，兼容负向轴。
+        lo = np.asarray(m.bbox_min, dtype=float)
+        hi = np.asarray(m.bbox_max, dtype=float)
+        hi_dist = float(np.where(D >= 0, hi, lo) @ D) - d_hi
+        lo_dist = d_lo - float(np.where(D >= 0, lo, hi) @ D)
         sign = 1.0 if hi_dist <= lo_dist else -1.0
         source = "through_model_boundary"
     if sign < 0:
@@ -1047,6 +1071,90 @@ def orient_exit(m: Model, seed: int, D: np.ndarray, A: np.ndarray, B: np.ndarray
                "end_walls": ends, "exit_sign": sign}
 
 
+def _direct_floor_frame(m, seed, local, params):
+    """仅用槽底及其共边直壁定轴。没有唯一可靠轴时交给邻域推断。"""
+    sp = params["features"]["行位槽"]
+    floor = m.faces[seed]
+    B = _orient_b(normal_of(floor))
+    pull = unit(params.get("pull_direction", [0, 0, 1]))
+    if abs(float(B @ pull)) < sp["horizontal_n_tol"]:
+        return None
+    if not _flat_support(floor, B, sp["search_floor_flatness"]):
+        return None
+    level = _floor_centroid(floor, B)
+    walls = {}
+    for fid in m.neighbors(seed):
+        if fid not in local:
+            continue
+        f = m.faces[fid]
+        if f.area < sp["wall_min_area"] or abs(float(normal_of(f) @ B)) > sp["vertical_n_tol"]:
+            continue
+        # 两壁都从底面向上延伸，台阶上沿、孔壁和下沉的外壁不参与配对。
+        heights = points_of(f) @ B - level
+        if not len(heights):
+            continue
+        if heights.max() <= sp["floor_band"] and heights.min() < -sp["floor_band"]:
+            # 有直壁向下连接更低一级，交给完整邻域区分台阶和槽底。
+            return None
+        if heights.min() >= -sp["floor_band"] and heights.max() > sp["floor_band"]:
+            walls[fid] = 1
+    if len(walls) < 2:
+        return None
+    candidates = {}
+    axes = []
+    cos_tol = float(np.cos(np.radians(sp["normal_cluster_deg"])))
+    for fid in walls:
+        axis = unit(np.cross(normal_of(m.faces[fid]), B))
+        if any(abs(float(axis @ other)) >= cos_tol for other in axes):
+            continue
+        axes.append(axis)
+        try:
+            pair = infer_wall_pair(m, walls, seed, axis, params)
+        except ValueError:
+            continue
+        if not pair.evidence["inside"]:
+            continue
+        D = unit(np.cross(_pair_normal_axis(m, pair), B))
+        A = unit(np.cross(B, D))
+        # 槽底应夹在两壁之间，防止把内部小凹口当成整个槽。
+        offsets = [float(m.faces[i].centroid @ A) for i in pair.faces]
+        a = points_of(floor) @ A
+        if a.min() < min(offsets) - sp["width_margin"] or a.max() > max(offsets) + sp["width_margin"]:
+            continue
+        d = points_of(floor) @ D
+        mid = (d.min() + d.max()) / 2
+        ends = [i for i in walls if abs(float(normal_of(m.faces[i]) @ D)) >= sp["end_wall_nd"]]
+        sides = {float(m.faces[i].centroid @ D) < mid for i in ends}
+        if len(sides) > 1:
+            continue
+        if sides == {False}:
+            D = -D
+        evidence = {"source": "floor_neighbors", "axis": D.tolist(),
+                    "guide_face": seed, "direct_ends": ends, "confidence": pair.evidence["span"]}
+        floors = list(m.shell_component(seed, COPLANAR, allowed=lambda i: (
+            i in local and abs(_floor_centroid(m.faces[i], B) - level) <= sp["floor_band"]
+            and min(offsets) - sp["width_margin"] <= float(m.faces[i].centroid @ A)
+            <= max(offsets) + sp["width_margin"])))
+        candidates[tuple(pair.faces)] = D, A, B, pair, floors, level, "lateral", evidence
+    return next(iter(candidates.values())) if len(candidates) == 1 else None
+
+
+def _outside_opening(f, D, A, B, a_lo, a_hi, bottom, top, sp):
+    """横跨槽口的外围面若没有三角形进入导向截面，不能算封口墙。"""
+    if not len(f.tris) or abs(float(normal_of(f) @ D)) < sp["end_wall_nd"]:
+        return False
+    a = f.tris @ A
+    if a.min() >= a_lo or a.max() <= a_hi:
+        return False
+    b = f.tris @ B
+    if b.min() >= bottom - sp["floor_band"]:
+        return False
+    # 保守取每个三角形的投影范围，有可能挡住截面就保留给端壁检查。
+    overlaps = ((a.max(axis=1) > a_lo) & (a.min(axis=1) < a_hi)
+                & (b.max(axis=1) > bottom) & (b.min(axis=1) < top))
+    return not np.any(overlaps)
+
+
 # ------------------------------------------------------------------ 规则入口
 def build_frame(m: Model, seed: int, params: dict, labels) -> SlideFrame:
     """先找槽底，仅非锚点种子需要换到槽底重算坐标系。"""
@@ -1057,6 +1165,9 @@ def build_frame(m: Model, seed: int, params: dict, labels) -> SlideFrame:
         raise ValueError("种子面附近没有足够的行位槽结构")
 
     def solve(anchor, local):
+        direct = _direct_floor_frame(m, anchor, local, params)
+        if direct is not None:
+            return direct
         direction, evidence = infer_motion_axis(m, local, anchor, params, labels)
         D, A, B, pair, _, _ = refine_axes(m, local, anchor, direction, params)
         if pair is None or A is None or B is None:
@@ -1066,7 +1177,8 @@ def build_frame(m: Model, seed: int, params: dict, labels) -> SlideFrame:
 
     D, A, B, pair, floors, level, mode_floor, axis_ev2 = solve(seed, patch)
     # 已点中槽底锚点时局部邻域完全相同，直接复用第一次的解。
-    floor_seed = max(floors, key=lambda f: (float(m.area_of(f)), -f))
+    floor_seed = seed if axis_ev2.get("source") == "floor_neighbors" else max(
+        floors, key=lambda f: (float(m.area_of(f)), -f))
     patch2 = patch
     if floor_seed != seed:
         patch2 = build_local_patch(m, floor_seed, params, labels, hops)
@@ -1103,9 +1215,23 @@ def build_frame(m: Model, seed: int, params: dict, labels) -> SlideFrame:
         )
         return frame
     b_floor = level
+    if axis_ev2.get("source") == "floor_neighbors":
+        offsets = [float(m.faces[i].centroid @ A) for i in pair.faces]
+        top = min(float((points_of(m.faces[i]) @ B).max()) for i in pair.faces)
+        rim = [i for i in patch2 if _outside_opening(
+            m.faces[i], D, A, B, min(offsets), max(offsets), level, top, sp)]
+        axis_ev2["outside_faces"] = rim
+        if rim:
+            patch2 = {i: hop for i, hop in patch2.items() if i not in rim}
     env = refine_envelope(m, patch2, pair, floors, b_floor, D, A, B, params)
     env["b_floor"] = b_floor
-    D, exit_ev = orient_exit(m, floor_seed, D, A, B, env, patch2, params)
+    D, exit_ev = orient_exit(m, floor_seed, D, A, B, env, patch2, params,
+                             direct_end=bool(axis_ev2.get("direct_ends")))
+    if exit_ev["exit_sign"] < 0 and env["wall_faces"]:
+        largest = max(m.faces[i].area for i in env["wall_faces"])
+        env["guide_d_min"] = max(float((points_of(m.faces[i]) @ D).min())
+                                 for i in env["wall_faces"]
+                                 if m.faces[i].area >= sp["wall_area_ratio"] * largest)
     # 重新计算 d 包络（符号翻转后）。
     d_min, d_max = exit_ev["d_min"], exit_ev["d_max"]
     axis_source = exit_ev["axis_source"]
@@ -1182,7 +1308,7 @@ def step_allowed(m: Model, to: int, frame: SlideFrame, params: dict,
     from .features import hole_like
 
     f = m.faces[to]
-    if f.outer_wall:
+    if f.outer_wall or to in frame.axis_evidence.get("axis", {}).get("outside_faces", ()):
         return "reject", "OUTER"
     if hole_like(m, f, params) and not _hole_opening(m, f, frame, params):
         return "reject", "HOLE"
@@ -1262,12 +1388,38 @@ def step_allowed(m: Model, to: int, frame: SlideFrame, params: dict,
     return "reject", "TRANSITION_OUT"
 
 
+def _slide_chamfer(m: Model, fid: int, params: dict) -> bool:
+    """在已收面内分出带状倒角，不改变生长、截面测量或质量门。"""
+    sp = params["features"]["行位槽"]
+    f = m.faces[fid]
+    if f.fillet or f.area <= 0 or not len(f.sample_normals):
+        return False
+    edges = sorted((m.edge(fid, nb) for nb in m.neighbors(fid)),
+                   key=lambda e: e.length, reverse=True)
+    if len(edges) < 2 or edges[0].length <= 0:
+        return False
+    if f.area / edges[0].length > params["slope"]["chamfer_max_width"]:
+        return False
+    if edges[1].length < sp.get("chamfer_edge_ratio", 0.5) * edges[0].length:
+        return False
+    # 翻面的 STEP 会把同一折角报告成补角。
+    minimum = sp.get("chamfer_min_bend_deg", 10.0)
+    for edge in edges[:2]:
+        angle = min(edge.bend_deg, 180.0 - edge.bend_deg)
+        if edge.etype == "tangent" or not minimum <= angle <= 90.0 - minimum:
+            return False
+    alignment = np.abs(f.sample_normals @ normal_of(f))
+    return bool(np.all(alignment >= np.cos(np.radians(sp.get("chamfer_normal_deg", 8.0)))))
+
+
 # ------------------------------------------------------------------ 截面/滑动空间
 
 
-def _slice_face(f, D: np.ndarray, t: float, A: np.ndarray, B: np.ndarray):
-    """面与 d=t 截面的交线端点，返回 [(a,b), ...]。"""
+def _slice_face(f, D: np.ndarray, t: float, A: np.ndarray, B: np.ndarray, *, segments=False):
+    """面与 d=t 截面的交线端点。比较轮廓时按三角形保留线段配对。"""
     if not len(f.tris):
+        if segments:
+            return []
         pts = points_of(f)
         sel = pts[np.abs(pts @ D - t) <= 0.5]
         return [(float(p @ A), float(p @ B)) for p in sel]
@@ -1277,7 +1429,9 @@ def _slice_face(f, D: np.ndarray, t: float, A: np.ndarray, B: np.ndarray):
     crosses = (dv.min(axis=1) <= 0) & (dv.max(axis=1) >= 0)
     tris, dv = tris[crosses], dv[crosses]
     out = []
+    lines = []
     for tri, ds in zip(tris, dv):
+        first = len(out)
         for i, j in ((0, 1), (1, 2), (2, 0)):
             a, b = float(ds[i]), float(ds[j])
             if a == 0.0 and b == 0.0:
@@ -1290,7 +1444,293 @@ def _slice_face(f, D: np.ndarray, t: float, A: np.ndarray, B: np.ndarray):
                 else:
                     p = tri[i] + (a / (a - b)) * (tri[j] - tri[i])
                 out.append((float(p @ A), float(p @ B)))
-    return out
+        if segments:
+            # 截面正好穿过网格顶点时，同一端点可能重复出现。
+            pair = list(dict.fromkeys(out[first:]))
+            if len(pair) == 2:
+                lines.append(pair)
+    return lines if segments else out
+
+
+def _swept_profile(f, frame, params):
+    """识别因平均法向而落在普通壁面判据之间的轴向等截面曲面。"""
+    sp = params["features"]["行位槽"]
+    if f.stype == "plane" or f.fillet or not len(f.tris) or len(f.sample_normals) < 3:
+        return False
+    normals = f.sample_normals
+    tol = np.sin(np.radians(sp.get("sweep_normal_tol_deg", 2.0)))
+    if not np.all(np.abs(normals @ frame.D) <= tol):
+        return False
+    # 排除平直斜面和完整的轴向孔壁，后者不能沿全圆进入孔底。
+    spread = np.cos(np.radians(sp.get("chamfer_normal_deg", 8.0)))
+    if (np.all(np.abs(normals @ normal_of(f)) >= spread)
+            or (f.wrap_deg or 0) >= 360.0 - params["geometry"]["shell_angle_tol_deg"]):
+        return False
+    lo, hi, a0, a1, b0, b1 = frame.coords(f)
+    if (lo < frame.d_min - frame.length_margin or hi > frame.d_max + frame.length_margin
+            or a0 < frame.a_min - frame.width_margin or a1 > frame.a_max + frame.width_margin
+            or b0 < frame.b_floor - frame.top_margin or b1 > frame.b_top + frame.top_margin
+            or hi - lo < frame.length * sp.get("sweep_min_length_ratio", 0.25)):
+        return False
+
+    from shapely.geometry import MultiLineString
+    count = max(3, int(sp.get("profile_stations", 5)))
+    required = max(3, int(np.ceil(count * sp.get("sweep_stable_ratio", 0.60))))
+    deviation = max(frame.width_margin, 2 * params["geometry"]["mesh_deflection"])
+    run = []
+    for d in np.linspace(lo, hi, count + 2)[1:-1]:
+        segments = _slice_face(f, frame.D, d, frame.A, frame.B, segments=True)
+        if not segments:
+            run.clear()
+            continue
+        # 两片三角形可能沿相反方向计算同一交点。对齐浮点舍入后再判断闭环。
+        profile = MultiLineString(np.round(segments, decimals=9).tolist())
+        if profile.length <= deviation or profile.boundary.is_empty:
+            run.clear()
+            continue
+        # 只允许首尾被裁剪。窗口内所有截面两两比较，避免渐变截面累积漂移。
+        for i in range(len(run) - 1, -1, -1):
+            if profile.hausdorff_distance(run[i]) > deviation:
+                del run[:i + 1]
+                break
+        run.append(profile)
+        if len(run) >= required:
+            return True
+    return False
+
+
+def _closed_contact(m, frm, to):
+    """共享边必须闭合，兼容一条整圆边或拆成多段的圆环。"""
+    ids = m.edge(frm, to).edge_ids
+    if not ids:
+        return False
+    degree = {}
+    for eid in ids:
+        edge = m.topology_edges[eid]
+        if edge.closed:
+            continue
+        if len(edge.vertex_ids) != 2:
+            return False
+        for vertex in edge.vertex_ids:
+            degree[vertex] = degree.get(vertex, 0) + 1
+    return all(n == 2 for n in degree.values())
+
+
+def _collect_sweep_caps(m, sweep, frame, params, labels, decisions, core, bridges):
+    """沿曲面端部闭环补齐共面端盖。只允许沿已核实的边往返。"""
+    lo, hi, a0, a1, b0, b1 = frame.coords(m.faces[sweep])
+    flat = params["features"]["行位槽"].get("search_floor_flatness", 0.01)
+    todo = deque([(sweep, None)])
+    while todo:
+        frm, end = todo.popleft()
+        for fid in m.neighbors(frm):
+            if fid in labels or fid in core or not _closed_contact(m, frm, fid):
+                continue
+            f = m.faces[fid]
+            if step_allowed(m, fid, frame, params, frm) != ("in", "SLIDE_WALL"):
+                continue
+            d0, d1, u0, u1, v0, v1 = frame.coords(f)
+            plane = min((lo, hi), key=lambda t: abs(t - d0)) if end is None else end
+            if (max(abs(d0 - plane), abs(d1 - plane)) > flat
+                    or u0 < a0 - frame.width_margin or u1 > a1 + frame.width_margin
+                    or v0 < b0 - frame.top_margin or v1 > b1 + frame.top_margin):
+                continue
+            decisions[fid] = ("in", "SLIDE_SWEEP_CAP")
+            core.add(fid)
+            bridges[fid] = (frm,)
+            if frm != sweep:
+                bridges[frm] += (fid,)
+            todo.append((fid, plane))
+
+
+def _profile_drift(f, wall, frame, stations):
+    """同一 D 位置比较横向投影，返回各截面间隙。高度不同，不能据此单独判退。"""
+    lo, hi = frame.coords(f)[:2]
+    start, end = frame.coords(wall)[:2]
+    lo, hi = max(lo, start, frame.d_min), min(hi, end, frame.d_max)
+    if hi - lo <= frame.length_margin:
+        return []
+    gaps = []
+    for d in np.linspace(lo, hi, stations + 2)[1:-1]:
+        a = _slice_face(f, frame.D, d, frame.A, frame.B)
+        b = _slice_face(wall, frame.D, d, frame.A, frame.B)
+        if not a or not b:
+            continue
+        left, right = [pt[0] for pt in a], [pt[0] for pt in b]
+        gaps.append(max(0.0, min(left) - max(right), min(right) - max(left)))
+    return gaps
+
+
+def _bridge_edges(m, fid, frame, params):
+    """倒角只能经两条支撑长边连接水平面和壁面，不能沿短边走到旁支。"""
+    sp = params["features"]["行位槽"]
+    sides = sorted(m.neighbors(fid), key=lambda n: -m.edge(fid, n).length)[:2]
+    if len(sides) != 2:
+        return ()
+    normals = [abs(float(normal_of(m.faces[i]) @ frame.B)) for i in sides]
+    if min(normals) <= sp["vertical_n_tol"] and max(normals) >= sp["horizontal_n_tol"]:
+        return tuple(sides)
+    return ()
+
+
+def plan_lateral_growth(m, frame, labels, params):
+    """先从槽底构建主体，再冻结主体复核薄壁，最后只附加直接相连的过渡面。"""
+    sp = params["features"]["行位槽"]
+    anchor = max(frame.floor_faces, key=lambda i: (float(m.area_of(i)), -i))
+    if anchor in labels:
+        raise ValueError("行位槽底面已被标注")
+    core = {anchor}
+    queue = deque([anchor])
+    decisions = {anchor: ("in", "SLIDE_STEP")}
+    pending, bridges, kinds = {}, {}, {}
+    sweep_checks = {}
+    diagnostics = {}
+
+    def kind(fid):
+        if fid not in kinds:
+            face = m.faces[fid]
+            if fid in frame.floor_faces:
+                kinds[fid] = "body"
+            elif _hole_opening(m, face, frame, params):
+                kinds[fid] = "opening"
+            elif _slide_chamfer(m, fid, params):
+                kinds[fid] = "chamfer"
+            elif _narrow(m, face, params):
+                kinds[fid] = "narrow"
+            else:
+                kinds[fid] = "body"
+        return kinds[fid]
+
+    while queue:
+        frm = queue.popleft()
+        for fid in bridges.get(frm, m.neighbors(frm)):
+            if fid in labels or fid in core:
+                continue
+            mode, reason = step_allowed(m, fid, frame, params, frm)
+            if reason == "TRANSITION_OUT" and frm not in bridges:
+                if fid not in sweep_checks:
+                    sweep_checks[fid] = _swept_profile(m.faces[fid], frame, params)
+                if sweep_checks[fid]:
+                    mode, reason = "in", "SLIDE_SWEPT_PROFILE"
+            if mode != "in":
+                if fid not in pending:
+                    decisions[fid] = (mode, reason)
+                continue
+            f = m.faces[fid]
+            role = "body" if reason == "SLIDE_SWEPT_PROFILE" else kind(fid)
+            if role == "chamfer":
+                sides = _bridge_edges(m, fid, frame, params)
+                if frm not in sides:
+                    pending[fid] = role
+                    continue
+                # 从一条支撑长边进，只检查另一条。另一侧仍要通过完整槽内判定。
+                bridges[fid] = sides
+                reason = "SLIDE_CHAMFER_BRIDGE"
+            elif role == "opening":
+                pending[fid] = role
+                continue
+            elif role == "narrow" and reason != "SLIDE_STEP":
+                # 可靠的台阶接触和相切圆角可以连通主体。只有短边接触的直壁先等待。
+                edge = m.edge(frm, fid)
+                supported = (abs(float(normal_of(m.faces[frm]) @ frame.B)) >= sp["horizontal_n_tol"]
+                             or edge.etype == "tangent" or frm in bridges)
+                if not supported or frame.coords(f)[0] < frame.d_min - frame.length_margin:
+                    pending[fid] = role
+                    continue
+            pending.pop(fid, None)
+            decisions[fid] = ("in", reason)
+            core.add(fid)
+            queue.append(fid)
+
+    # 复核期间不再扩大主体。未确认的邻面不能互相提供支持。
+    body = core.difference(bridges)
+    for fid, role in pending.items():
+        contacts = sorted(body.intersection(m.neighbors(fid)))
+        if not contacts:
+            decisions[fid] = ("reject", "SLIDE_NO_SUPPORT")
+            continue
+        if role in ("chamfer", "opening"):
+            decisions[fid] = ("in", "HOLE_CHAMFER" if role == "opening" else "SLIDE_CHAMFER")
+            continue
+        f = m.faces[fid]
+        low = frame.coords(f)[0]
+        overrun = max(0.0, frame.d_min - low)
+        supported = any(abs(float(normal_of(m.faces[i]) @ frame.B)) >= sp["horizontal_n_tol"]
+                        for i in contacts)
+        if not supported and len(contacts) == 1:
+            longest = max(m.edge(fid, i).length for i in m.neighbors(fid))
+            width = f.area / max(longest, 1e-9)
+            tol = max(frame.width_margin, width * sp.get("profile_drift_ratio", 1.0))
+            stations = max(3, int(sp.get("profile_stations", 5)))
+            gaps = _profile_drift(f, m.faces[contacts[0]], frame, stations)
+            drift = len(gaps) >= 3 and float(np.median(gaps)) > tol and max(gaps) - min(gaps) > tol
+            if overrun > frame.length_margin or drift:
+                reason = "SLIDE_PROFILE_OUT" if drift else "SLIDE_INNER_OVERRUN"
+                decisions[fid] = ("reject", reason)
+                diagnostics[fid] = {"support": contacts, "reason": reason,
+                                    "inner_overrun": round(overrun, 3),
+                                    "profile_gaps": [round(v, 3) for v in gaps],
+                                    "tolerance": round(tol, 3)}
+                continue
+        decisions[fid] = ("in", "SLIDE_ATTACHED_WALL")
+    for fid, matched in sweep_checks.items():
+        if matched and fid in core:
+            _collect_sweep_caps(m, fid, frame, params, labels, decisions, core, bridges)
+    return decisions, core, bridges, diagnostics
+
+
+def slide_context(m, seed, params, labels):
+    """点击侧壁或过渡面时先回找可达的槽底，防止斜面主轴带偏整个槽。"""
+    sp = params["features"]["行位槽"]
+    pull = unit(params.get("pull_direction", [0, 0, 1]))
+    checked = set()
+    outside = set()
+
+    def context_for(frame):
+        ctx = {"seed": seed, "slide_frame": frame}
+        if frame.mode == "lateral":
+            plan, core, bridges, rejected = plan_lateral_growth(m, frame, labels, params)
+            if seed in rejected:
+                outside.add(seed)
+            if plan.get(seed, ("reject",))[0] != "in":
+                return None
+            ctx.update(slide_plan=plan, slide_core=core, slide_bridges=bridges,
+                       profile_rejections=rejected)
+        return ctx
+
+    # 先看点击面本身。自动搜索以槽底起步，通常无须搜索其他锚点。
+    def candidates():
+        yield seed
+        hops = int(sp.get("local_patch_hops", 4)) + int(sp.get("axis_patch_hops", 2))
+        patch = build_local_patch(m, seed, params, labels, hops, find_anchor=True)
+        yield from sorted((i for i in patch if i != seed),
+                          key=lambda i: (patch[i], -m.faces[i].area, i))
+
+    for fid in candidates():
+        f = m.faces[fid]
+        if fid in labels or abs(float(normal_of(f) @ pull)) < sp["horizontal_n_tol"]:
+            continue
+        if _direct_floor_frame(m, fid, build_local_patch(m, fid, params, labels, 1), params) is None:
+            continue
+        checked.add(fid)
+        try:
+            frame = build_frame(m, fid, params, labels)
+        except ValueError:
+            if fid == seed:
+                raise
+            continue
+        ctx = context_for(frame)
+        if ctx is not None:
+            return ctx
+    if seed in outside:
+        raise ValueError("所选窄面偏离行位槽轮廓或越过内端，请点槽底或导向壁")
+    # 无共边直壁对的槽（圆角隔开、盲槽等）仍由原来的多方向推断处理。
+    frame = build_frame(m, seed, params, labels)
+    if not checked.intersection(frame.floor_faces):
+        ctx = context_for(frame)
+        if ctx is not None:
+            return ctx
+    raise ValueError("所选面未接入行位槽主体，请点槽底或导向壁")
 
 
 def _cv(vals) -> float:
@@ -1424,6 +1864,11 @@ def analyze_slide(m: Model, result, faces, params: dict) -> dict:
         sliding_ok = not violations
 
     included = set(face_list)
+    plan = ctx.get("slide_plan", {})
+    profiles = {i for i in included if plan.get(i) == ("in", "SLIDE_SWEPT_PROFILE")}
+    caps = {i for i in included if plan.get(i) == ("in", "SLIDE_SWEEP_CAP")}
+    chamfers = hole_chamfers | {fid for fid in included if fid not in frame.floor_faces
+                                and _slide_chamfer(m, fid, params)}
     guide_walls = [f for f in frame.wall_faces if f in included]
     floor_ids = [f for f in frame.floor_faces if f in included]
     end_ids = [f for f in frame.end_wall_faces if f in included]
@@ -1444,6 +1889,11 @@ def analyze_slide(m: Model, result, faces, params: dict) -> dict:
         "step_count": len(steps),
         "step_heights": [round(float(x), 3) for x in steps],
         "floor_faces": floor_ids,
+        "slide_body_faces": sorted(included - chamfers),
+        "chamfer_faces": sorted(chamfers),
+        "profile_rejections": ctx.get("profile_rejections", {}),
+        "swept_profile_faces": sorted(profiles),
+        "sweep_end_faces": sorted(caps),
         "guide_wall_faces": guide_walls,
         "end_wall_faces": end_ids,
         "wall_count": len(guide_walls),

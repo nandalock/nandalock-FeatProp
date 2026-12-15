@@ -6,6 +6,7 @@ import math
 
 import numpy as np
 
+from .insert_pocket import competes_with_tiger
 from .features import TigerRule, is_transition, wall_angle_to_horizontal
 from .geometry import Model
 from .grow import grow
@@ -553,6 +554,9 @@ def find_tiger_seeds(m: Model, seed_face: int | None, params: dict,
         probe = probes[face] = _probe(m, feature, params, view)
         if probe["errors"]:
             continue
+        if competes_with_tiger(m, face, params, labels):
+            probe["insert_review"] = True
+            continue
         verified.append(feature)
         if round(score * size_factors[face], 1) >= auto:
             high.append(feature)
@@ -603,6 +607,9 @@ def find_tiger_seeds(m: Model, seed_face: int | None, params: dict,
                              "reasons": reasons, **extra})
             continue
         confidence = "high" if score >= auto and probe is not None else "review"
+        if probe and probe.get("insert_review"):
+            reasons.append("底面存在固定孔和安装围壁，可能是镶件位，请人工确认")
+            confidence = "review"
         record = _candidate_record(feature, score, details, reasons, confidence, source)
         provisional.append({**record, **extra})
 
@@ -670,6 +677,8 @@ def _auto_start(m, params, view, text_faces, cache):
                      and hp["lock_draft_min"] <= draft <= hp["lock_draft_max"])
         ranked.append((not preferred, feature["wall_count"] < 3, -feature["area"], face, feature))
     for *_, feature in sorted(ranked)[:int(hp["seed_scoring"]["probe_limit"])]:
+        if competes_with_tiger(m, feature["face"], params, view.labels):
+            continue
         if not _probe(m, feature, params, view)["errors"]:
             return int(feature["face"])
     raise ValueError("没有找到可用的虎口起始面，请手动点击一个平坦台面或凹虎口底面")

@@ -14,17 +14,17 @@ STEP 文件里的壳体名称就是 PowerMILL 的曲面组件名：
 
 ## 2. 名称怎么贴到 OCC 面上
 
-读取 STEP 时，`read_transferred_step_faces()` 从 OpenCascade 的转换记录取得 `ADVANCED_FACE` 实体和导入几何面的对应关系。查询表只包含曲面绑定。缝合沿用导入时的内部编号。
+读取 STEP 时，`read_transferred_step_faces()` 核对文件实体号，沿 OpenCascade 转换记录从每个 `ADVANCED_FACE` 正向查找几何面。若壳只有一个源面，也查询该壳及只含该壳的曲面模型，收集转换后拆出的各片。一个几何面同时指向不同实体时放弃这条冲突绑定。缝合沿用导入时的内部编号。
 
-转换记录无法为全部面给出唯一实体时，`attach_step_face_names()` 读取边界包围盒。它先校验 STEP 和 OCC 的面顺序，然后按包围盒尺寸与中心筛选候选，再按原评分选择。存在歧义的面留空。
+几何读取器完成转换后，在缝合之前通过 `STEPConstruct.FindShape_s(transfer.TransientProcess(), entity)` 查询嵌套几何。用 `original_faces.FindIndex` 定位真实面号。若 STEP 有面且直接命中数为零，`name_mapping.transfer_error` 记录回退原因。
 
-边界 BFS 可能漏掉 seam/poly 边，得到比 OCC 更小的包围盒，所以校验用“包含”而不是“相等”。
+面数不同仍保留已有绑定。仅在未绑定的实体和内部面之间按边界包围盒尺寸与中心进行补偿匹配。闭合边只有一个顶点时，退化为点的包围盒不能用来认面。无法唯一确定时留空。
 
 匹配成功时同时写入：
 
 - `Face.name`：STEP 壳体名 / PowerMILL 曲面名；
 - `Face.step_face_id`：STEP `ADVANCED_FACE` 实体号，例如 `#134420`；
-- `Model.step_face_map`：STEP 实体号 → SemiFace 内部面号，可用 `Model.face_for_step()` 查询。
+- `Model.step_face_groups` 按实体号保存所有内部面号，调用 `faces_for_step()` 获取整组。`step_face_map` 和 `face_for_step()` 只返回唯一对应的面。
 
 ## 3. 接口字段
 
@@ -53,6 +53,8 @@ STEP 文件里的壳体名称就是 PowerMILL 的曲面组件名：
   "records": 0,
   "named": 0,
   "matched": 0,
+  "transferred": 0,
+  "split_entities": 0,
   "step_ids": 0,
   "ambiguous": 0,
   "bbox_checked": 0
@@ -62,7 +64,7 @@ STEP 文件里的壳体名称就是 PowerMILL 的曲面组件名：
 `mode`：
 
 - `transfer`：通过 OpenCascade 转换记录挂接 STEP 实体和名称；
-- `order`：按 STEP/OCC 面顺序贴名；
+- `transfer+bbox` 表示保留转换绑定后尝试几何补偿。
 - `bbox`：按包围盒匹配；
 - `none`：没有可读的壳体名称。
 
@@ -70,7 +72,9 @@ STEP 文件里的壳体名称就是 PowerMILL 的曲面组件名：
 
 `SurfaceMap.BuildByName(faces, powerMillNames)`：
 
-- 用 `Face.name` 与 PowerMill 曲面名精确匹配（忽略大小写和首尾空格）；
+- 优先核对导入曲面名中的模型名、末尾实体号和源名。允许 PowerMILL 为重名源面追加 `_2` 等数字。已确认使用实体号的同模型曲面若编号冲突或缺失，不再按相似名称猜配。
+- 同一实体有多片时，每片都可反向高亮该 PowerMILL 曲面。单击取面积最大的片为种子，面积相同时取面号较小的片。手动增删时整组联动。
+- 其他名称按完整名、副本源名和壳标识依次匹配。
 - SemiFace `face` 仍是内部几何编号，生长和属性使用它；
 - 重名或 PowerMill 中不存在的名称不静默匹配；
 - 名称完全不可用时，回退 `BuildByIndex()`，面板提示“按顺序近似”。
@@ -81,7 +85,7 @@ STEP 文件里的壳体名称就是 PowerMILL 的曲面组件名：
 
 ## 5. 当前限制
 
-- 一个 shell 一个面是常见形态；一个 shell 多个面时名称会重复，PowerCAM 标记为歧义。
+- 同名且缺少可核对实体号的面保留歧义。
 - 没有名称的壳体使用 `st{壳体ID}_{面ID}`；如果 PowerMILL 的实际命名不同，需要按实际名称调整。
 - STEP 必须是 ISO 10303-21 明文格式；读不到名称时回退顺序映射。
 - 完全对称且尺寸相同的面可能无法靠 bbox 唯一匹配，歧义面不自动选择。

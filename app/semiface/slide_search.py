@@ -15,7 +15,7 @@ import numpy as np
 from .features import make_rule
 from .grow import grow
 from .measure import measure
-from .slide_groove import normal_of, points_of, unit
+from .slide_groove import _flat_support, normal_of, points_of, unit
 
 
 def _grow(m, seed: int, params: dict, labels: dict):
@@ -52,22 +52,6 @@ def _signature(m, seed: int, result, params: dict) -> dict:
         "mode": frame.mode,
         "attributes": attrs,
     }
-
-
-def _flat_support(f, normal, tolerance: float) -> bool:
-    """只在全局找种子时检查平面度。弧面平均法向也可能恰好朝上。"""
-    if f.stype == "plane":
-        return True
-    if f.stype in ("cone", "cylinder", "sphere", "torus"):
-        return False
-    # CAD 平面也可能以 B 样条表示。沿面自身法向测厚，兼容斜置和翻面。
-    pts = points_of(f)
-    if len(pts) < 3:
-        return False
-    offsets = pts @ normal
-    if len(f.samples):
-        offsets = np.concatenate((offsets, f.samples @ normal))
-    return float(np.ptp(offsets)) <= tolerance
 
 
 def _side_pair_ok(m, fid, floor_n, pull, sp, min_height):

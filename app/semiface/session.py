@@ -75,6 +75,7 @@ class Session:
         self.global_gate: dict | None = None
         self.global_tiger: dict | None = None
         self.global_slide: dict | None = None
+        self.global_insert: dict | None = None
 
     @classmethod
     def open(cls, path: str, params: dict, operator: str = "") -> "Session":
@@ -124,11 +125,11 @@ class Session:
                 continue
             if t in POCKET_TYPES:                        # 凹陷类：量完再定是坑位/镶件位/行位槽
                 sug = measure(self.m, t, r, r.faces(), self.params).get("suggested_type", t)
-                if sug == "行位槽":
-                    # 长条槽改由行位槽规则按运动方向/导向截面重新生长；
+                if sug in ("行位槽", "镶件位") and sug != t:
+                    # 分类改变时由目标规则重新生长；
                     # 失败（例如四周封闭的浅坑）则保留原凹陷类结果。
                     try:
-                        r = self._grow("行位槽", seed)
+                        r = self._grow(sug, seed)
                     except ValueError:
                         sug = t
                 r.feature_type = sug
@@ -868,7 +869,13 @@ class Session:
         }
 
     def _global_slide_view(self) -> dict:
-        g = self.global_slide
+        return self._seat_view(self.global_slide)
+
+    def _global_insert_view(self) -> dict:
+        return self._seat_view(self.global_insert)
+
+    @staticmethod
+    def _seat_view(g) -> dict:
         if g is None:
             return {"status": "none", "groups": []}
         groups = [{k: v for k, v in group.items() if k != "result"}
@@ -937,6 +944,7 @@ class Session:
             "tigers": ("虎口", self.global_tiger, self._global_tiger_view),
             "runners": ("流道", self.global_runner, self._global_runner_view),
             "gates": ("水口", self.global_gate, self._global_gate_view),
+            "inserts": ("镶件位", self.global_insert, self._global_insert_view),
             "slides": ("行位槽", self.global_slide, self._global_slide_view),
         }
         if kind not in choices:
@@ -978,7 +986,7 @@ class Session:
             group["attributes"] = attrs
             gate = (self._global_gate_errors(result, faces, attrs)
                     if feature == "水口" else quality_gate(self.m, feature, attrs))
-            if feature in ("虎口", "行位槽"):
+            if feature in ("虎口", "行位槽", "镶件位"):
                 # 人工补面的虎口/行位槽组：质量门只提示，不阻止确认。
                 manual_group = bool(preview.get("manual")) or bool(add)
                 group["gate_errors"] = [] if manual_group else gate
@@ -1000,6 +1008,7 @@ class Session:
         return {"runner": self._global_runner_view(),
                 "gate": self._global_gate_view(),
                 "tiger": self._global_tiger_view(),
+                "insert": self._global_insert_view(),
                 "slide": self._global_slide_view()}
 
     def expand_global_tigers(self, manual_seed: int, seeds=(), manual: bool = False) -> dict:
@@ -1118,16 +1127,19 @@ class Session:
         return {"status": "discarded"}
 
     def expand_global_slides(self, manual_seed: int, seeds=(), manual: bool = False) -> dict:
-        """按队列扩散行位槽；先扩散人工种子，再扩散相似槽。
+        return self._expand_seats("行位槽", manual_seed, seeds, manual)
 
-        manual=True 表示队列由工程师人工确认/增删，质量门只提示不拦截。
-        """
+    def expand_global_inserts(self, manual_seed: int, seeds=(), manual: bool = False) -> dict:
+        return self._expand_seats("镶件位", manual_seed, seeds, manual)
+
+    def _expand_seats(self, feature, manual_seed, seeds, manual):
+        prefix = "GI" if feature == "镶件位" else "GS"
         if self.draft is not None:
-            raise ValueError("当前还有草稿未确认，不能执行行位槽队列扩散")
+            raise ValueError(f"当前还有草稿未确认，不能执行{feature}队列扩散")
         if self.batch:
             raise ValueError("当前还有批量草稿未处理")
-        if self.global_slide is not None:
-            raise ValueError("已有行位槽队列结果，请先确认或放弃")
+        if self.global_slide is not None or self.global_insert is not None:
+            raise ValueError("已有行位槽或镶件位队列结果，请先确认或放弃")
         if manual_seed not in self.m.faces:
             raise ValueError(f"面号不存在：{manual_seed}")
         if manual_seed in self.labels:
@@ -1135,8 +1147,11 @@ class Session:
 
         candidates = [int(s) for s in seeds if int(s) in self.m.faces]
         if not candidates:
-            from .slide_search import find_slide_seeds
-            found = find_slide_seeds(self.m, manual_seed, self.params, self.labels)
+            if feature == "镶件位":
+                from .insert_pocket import find_insert_seeds as find_seeds
+            else:
+                from .slide_search import find_slide_seeds as find_seeds
+            found = find_seeds(self.m, manual_seed, self.params, self.labels)
             candidates = [int(item["face"]) for item in found["candidates"]]
         ordered = [manual_seed]
         for seed in candidates:
@@ -1154,7 +1169,7 @@ class Session:
             if seed in labels or seed in reserved or seed in consumed:
                 continue
             try:
-                result = self._grow_with_labels("行位槽", seed, labels)
+                result = self._grow_with_labels(feature, seed, labels)
             except ValueError as exc:
                 errors.append({"seed_face": seed, "message": str(exc)})
                 continue
@@ -1164,17 +1179,17 @@ class Session:
             if overlap:
                 errors.append({
                     "seed_face": seed,
-                    "message": "与已扩展行位槽重叠：" +
+                    "message": f"与已扩展{feature}重叠：" +
                                ", ".join(str(f) for f in sorted(overlap)[:10]),
                 })
                 continue
             consumed.update(s for s in ordered if s in occupied)
             reserved.update(occupied)
-            labels.update({f: "行位槽" for f in occupied})
-            attrs = measure(self.m, "行位槽", result, faces, self.params)
-            gate = quality_gate(self.m, "行位槽", attrs)
+            labels.update({f: feature for f in occupied})
+            attrs = measure(self.m, feature, result, faces, self.params)
+            gate = quality_gate(self.m, feature, attrs)
             groups.append({
-                "group_id": f"GS-{len(groups) + 1:03d}",
+                "group_id": f"{prefix}-{len(groups) + 1:03d}",
                 "start_seed": seed,
                 "consumed_seeds": sorted(s for s in ordered if s in occupied),
                 "faces": faces,
@@ -1188,32 +1203,45 @@ class Session:
             })
         if not groups:
             detail = errors[0]["message"] if errors else "没有可用种子"
-            raise ValueError("没有可扩展的行位槽：" + detail)
-        self.global_slide = {
+            raise ValueError(f"没有可扩展的{feature}：" + detail)
+        preview = {
             "status": "preview", "manual_seed": manual_seed, "manual": manual,
             "seed_faces": ordered, "groups": groups, "errors": errors,
         }
-        return self._global_slide_view()
+        if feature == "镶件位":
+            self.global_insert = preview
+        else:
+            self.global_slide = preview
+        return self._seat_view(preview)
 
     def confirm_global_slides(self) -> dict:
-        g = self.global_slide
+        return self._confirm_seats("行位槽", self.global_slide)
+
+    def confirm_global_inserts(self) -> dict:
+        return self._confirm_seats("镶件位", self.global_insert)
+
+    def discard_global_inserts(self) -> dict:
+        self.global_insert = None
+        return {"status": "discarded"}
+
+    def _confirm_seats(self, feature, g):
         if g is None or g["status"] != "preview":
-            raise ValueError("没有待确认的行位槽队列预览")
+            raise ValueError(f"没有待确认的{feature}队列预览")
         blocked = [{"group_id": group["group_id"],
                     "seed_face": group["start_seed"],
                     "gate_errors": group["gate_errors"]}
                    for group in g["groups"] if group["gate_errors"]]
         if blocked:
             return {"status": "blocked", "groups": blocked,
-                    "global": self._global_slide_view()}
+                    "global": self._seat_view(g)}
         records = []
         for group in g["groups"]:
             rec = self._make_record(
-                "行位槽", group["faces"], group["paint_faces"],
+                feature, group["faces"], group["paint_faces"],
                 group["start_seed"], group["result"], group["attributes"],
                 1 + len(group.get("added", ())) + len(group.get("removed", ())),
                 group.get("added", ()), group.get("removed", ()), False,
-                "人工确认(行位槽队列)")
+                f"人工确认({feature}队列)")
             group["feature_id"] = rec["feature_id"]
             records.append(rec)
         g["status"] = "confirmed"
@@ -1221,8 +1249,11 @@ class Session:
                          "seed_face_id": rec["seed_face_id"]}
                         for rec in records]
         result = {"status": "saved", "records": records,
-                  "global": self._global_slide_view()}
-        self.global_slide = None
+                  "global": self._seat_view(g)}
+        if feature == "镶件位":
+            self.global_insert = None
+        else:
+            self.global_slide = None
         return result
 
     def discard_global_slides(self) -> dict:
@@ -1548,6 +1579,20 @@ class Session:
                "type_changed": type_changed, "layer": ftype,
                "color": self.params["layer_colors"].get(ftype)}
         self.records[fid] = rec
+        if ftype in ("行位槽", "镶件位"):
+            chamfers = set(attrs.get("chamfer_faces", ())) & set(paint_faces)
+            rec["chamfer_face_ids"] = sorted(chamfers)
+            key = "slide_body_face_ids" if ftype == "行位槽" else "insert_body_face_ids"
+            rec[key] = sorted(set(paint_faces) - chamfers)
+            if ftype == "镶件位":
+                rec["fixing_face_ids"] = []
+                for face, diameter in zip(attrs.get("fixing_faces", ()), attrs.get("fixing_diameters", ())):
+                    if face in self.labels:
+                        continue
+                    hole = GrowthResult("孔", [face], {face: "in"}, {face: "INSERT_FIXING"})
+                    data = dict(common(self.m, [face]), diameter=diameter, insert_id=fid)
+                    self._make_record("孔", [face], [face], face, hole, data, 0, (), (), False, status)
+                    rec["fixing_face_ids"].append(face)
         if ftype == "虎口":
             rec["vertical_face_ids"] = sorted(
                 set(attrs.get("vertical_wall_faces", ())) & set(paint_faces))
@@ -1723,6 +1768,15 @@ class Session:
                 layers[k] = faces
             faces.update(self.slope[k])
         for rec in self.records.values():
+            if rec.get("feature_type") in ("行位槽", "镶件位"):
+                # 整槽参与拓扑，导出只拆分本记录最终持有的面。
+                owned = {f for f in rec["paint_face_ids"]
+                         if self.face_feature.get(f) == rec["feature_id"]}
+                chamfers = owned.intersection(rec.get("chamfer_face_ids", ()))
+                layers.setdefault(rec["feature_type"], set()).difference_update(chamfers)
+                layers["倒角"].difference_update(owned - chamfers)
+                layers["倒角"].update(chamfers)
+                continue
             if rec.get("feature_type") != "虎口":
                 continue
             vertical = set(rec.get("vertical_face_ids") or ())

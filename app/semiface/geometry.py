@@ -118,7 +118,8 @@ class Model:
     shape: object = None
     sew_info: dict = field(default_factory=dict)
     name_info: dict = field(default_factory=dict)
-    step_face_map: dict[int, int] = field(default_factory=dict)  # STEP 实体号 -> 内部面号
+    step_face_map: dict[int, int] = field(default_factory=dict)  # 仅唯一对应的实体
+    step_face_groups: dict[int, tuple[int, ...]] = field(default_factory=dict)
     hole_openings: tuple[HoleOpening, ...] = ()
     hole_support_faces: frozenset[int] = frozenset()
     topology_edges: dict[int, TopologyEdge] = field(default_factory=dict)
@@ -135,8 +136,11 @@ class Model:
         return self.adj.get(f, [])
 
     def face_for_step(self, step_face_id: int) -> int | None:
-        """STEP ADVANCED_FACE 实体号 -> 内部面号；未建立映射时返回 None。"""
+        """仅返回唯一面。拆分面请用 faces_for_step。"""
         return self.step_face_map.get(int(step_face_id))
+
+    def faces_for_step(self, step_face_id: int) -> tuple[int, ...]:
+        return self.step_face_groups.get(int(step_face_id), ())
 
     def shells_for(self, f: int, kind: str | None = None) -> tuple[SmallShell, ...]:
         return tuple(self.small_shells[i] for i in self.faces[f].shell_ids

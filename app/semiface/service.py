@@ -18,6 +18,7 @@ from . import load_params
 from .model_cache import PreparedModels
 from .seed_search import find_runner_seeds, find_runner_start
 from .session import Session, _jsonable
+from .insert_pocket import find_insert_seeds
 from .slide_search import find_slide_seeds
 from .tiger_search import find_tiger_seeds
 
@@ -111,7 +112,7 @@ def load(req: LoadReq):
     mid = uuid.uuid4().hex[:12]
     SESSIONS[mid] = s
     return _ok({"model_id": mid, "face_count": len(s.m.faces), "slope_auto": s.slope,
-                "text_groups": s.text_groups, "params_version": params["params_version"],
+                "text_groups": s.text_groups, "params_version": params["params_version"], "rule_version": params["rule_version"],
                 "name_mapping": s.m.name_info})
 
 
@@ -148,6 +149,12 @@ def tiger_seeds(mid: str, req: SeedSearchReq):
                  s.text_groups)
 
 
+@app.post("/models/{mid}/insert/seeds")
+def insert_seeds(mid: str, req: SeedSearchReq):
+    s = _s(mid)
+    return _call(find_insert_seeds, s.m, req.seed_face, s.params, s.labels)
+
+
 @app.post("/models/{mid}/slide/seeds")
 def slide_seeds(mid: str, req: SeedSearchReq):
     s = _s(mid)
@@ -166,9 +173,10 @@ def auto_seeds(mid: str, req: AutoSeedReq):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         seed = result["seed_face"]
-    elif req.feature_type == "行位槽":
+    elif req.feature_type in ("行位槽", "镶件位"):
+        search = find_insert_seeds if req.feature_type == "镶件位" else find_slide_seeds
         try:
-            result = find_slide_seeds(s.m, None, s.params, s.labels)
+            result = search(s.m, None, s.params, s.labels)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         seed = result["reference"]["face"]
@@ -218,6 +226,21 @@ def confirm_global_tigers(mid: str):
 @app.post("/models/{mid}/global/tigers/discard")
 def discard_global_tigers(mid: str):
     return _call(_s(mid).discard_global_tigers)
+
+
+@app.post("/models/{mid}/global/inserts/expand")
+def expand_global_inserts(mid: str, req: GlobalRunnerExpandReq):
+    return _call(_s(mid).expand_global_inserts, req.seed_face, req.seeds, req.manual)
+
+
+@app.post("/models/{mid}/global/inserts/confirm")
+def confirm_global_inserts(mid: str):
+    return _call(_s(mid).confirm_global_inserts)
+
+
+@app.post("/models/{mid}/global/inserts/discard")
+def discard_global_inserts(mid: str):
+    return _call(_s(mid).discard_global_inserts)
 
 
 @app.post("/models/{mid}/global/slides/expand")

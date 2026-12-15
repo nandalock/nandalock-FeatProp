@@ -310,7 +310,8 @@ def _parse_entities(path: str, *, names_only: bool = False) -> _EntityStore:
         if not m:
             continue
         entity_type = m.group(1)
-        if names_only and entity_type == "ADVANCED_FACE":
+        if names_only and entity_type in ("ADVANCED_FACE", "OPEN_SHELL", "CLOSED_SHELL",
+                                          "SHELL_BASED_SURFACE_MODEL"):
             store.face_positions[eid] = position
         if entity_type not in needed:
             continue
@@ -390,17 +391,20 @@ def _face_bounds(store: _EntityStore, points: dict[int, tuple[float, float, floa
     return (tuple(lo), tuple(hi))
 
 
-def read_step_faces(path: str, compute_bounds: bool = True) -> list[StepFaceRecord]:
+def read_step_faces(path: str, compute_bounds: bool = True, *,
+                    skip_bounds_for: set[int] | None = None) -> list[StepFaceRecord]:
     """Return one record per shell face, in STEP shell/face order.
 
     Names come from ``SHELL_BASED_SURFACE_MODEL`` when present, otherwise from
     ``OPEN_SHELL`` / ``CLOSED_SHELL``.  Unnamed shells use the same synthesized
     ``st{shell}_{face}`` name as PowerMILL's original-CAD import.
     """
-    return _face_records(_parse_entities(path, names_only=not compute_bounds), compute_bounds)
+    return _face_records(_parse_entities(path, names_only=not compute_bounds), compute_bounds,
+                         skip_bounds_for)
 
 
-def _face_records(store: _EntityStore, compute_bounds: bool) -> list[StepFaceRecord]:
+def _face_records(store: _EntityStore, compute_bounds: bool,
+                  skip_bounds_for: set[int] | None = None) -> list[StepFaceRecord]:
     points = _points(store) if compute_bounds else {}
 
     # PowerMILL names are on SHELL_BASED_SURFACE_MODEL for Autodesk exports.
@@ -432,7 +436,9 @@ def _face_records(store: _EntityStore, compute_bounds: bool) -> list[StepFaceRec
                 continue
             seen_faces.add(face_id)
             face_name = name if name else f"st{shell_id}_{face_id}"
-            bounds = _face_bounds(store, points, face_id) if compute_bounds else None
+            bounds = None
+            if compute_bounds and not (skip_bounds_for and face_id in skip_bounds_for):
+                bounds = _face_bounds(store, points, face_id)
             records.append(StepFaceRecord(
                 name=face_name,
                 shell_id=shell_id,
@@ -444,111 +450,100 @@ def _face_records(store: _EntityStore, compute_bounds: bool) -> list[StepFaceRec
     return records
 
 
-def _calibrate_offset(reader, original_faces, records, store) -> int | None:
-    """Calibrate the OCC-face-index -> ordered STEP-face offset from a few samples."""
-    try:
-        step_model = reader.StepModel()
-        transfer = reader.WS().TransferReader()
-    except Exception:
-        return None
-    if step_model is None or transfer is None:
-        return None
-
-    n = original_faces.Size()
-    if n <= 0 or len(records) != n:
-        return None
-
-    # Keep the entity wrappers alive: their hash is used as the identity key.
-    alive: list[object] = []
-    eid_by_hash: dict[int, int] = {}
-    for face_id, position in store.face_positions.items():
-        try:
-            entity = step_model.Entity(position)
-        except Exception:
-            continue
-        if entity is None or entity.DynamicType().Name() != "StepShape_AdvancedFace":
-            continue
-        alive.append(entity)
-        eid_by_hash[hash(entity)] = face_id
-    if not eid_by_hash:
-        return None
-
-    position_by_eid = {rec.face_id: i for i, rec in enumerate(records)}
-    candidates = {1, max(1, n // 10), max(1, n // 4), max(1, n // 2),
-                  max(1, 3 * n // 4), n, 10, 100, 1000, 3000}
-    samples = sorted(i for i in candidates if 1 <= i <= n)
-    offsets = []
-    for face_index in samples:
-        try:
-            entity = transfer.EntityFromShapeResult(original_faces.FindKey(face_index), 1)
-        except Exception:
-            continue
-        eid = eid_by_hash.get(hash(entity)) if entity is not None else None
-        position = position_by_eid.get(eid) if eid is not None else None
-        if position is None:
-            continue
-        offset = face_index - position - 1
-        if offset >= 0:
-            offsets.append(offset)
-    if not offsets:
-        return None
-
-    counts = Counter(offsets)
-    best, count = counts.most_common(1)[0]
-    required = 5 if len(offsets) >= 5 else len(offsets)
-    if count < required or not (0 <= best < n):
-        return None
-    top = counts.most_common(2)
-    if len(top) > 1 and top[0][1] == top[1][1]:
-        return None
-    return best
-
-
 def read_transferred_step_faces(path: str, reader, original_faces) -> dict[int, StepFaceRecord]:
-    """Map STEP face entities onto OCC face indexes before sewing.
+    """Follow STEP -> transferred shape -> original OCC face, before sewing.
 
-    Only a handful of ``EntityFromShapeResult`` samples are used to calibrate
-    the index offset; the full per-face exact lookup is too slow on large STEP
-    files. The returned mapping is partial when prefix faces have no entity.
+    A single entity can produce a face, a shell or a compound. Never infer a
+    global offset from the order of the other faces.
     """
+    from OCP.STEPConstruct import STEPConstruct
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+
     store = _parse_entities(path, names_only=True)
-    try:
-        step_model = reader.StepModel()
-    except Exception:
+    records = _face_records(store, compute_bounds=False)
+    step_model = reader.StepModel()
+    transfer = reader.WS().TransferReader()
+    if step_model is None or transfer is None:
         return {}
-    if step_model is None or store.entity_count != step_model.NbEntities():
-        return {}
-    records = sorted(_face_records(store, compute_bounds=False), key=lambda rec: rec.face_id)
-    if len(records) != original_faces.Size():
-        return {}
+    process = transfer.TransientProcess()
+    if process is None:
+        raise RuntimeError("STEP 读取器未保留实体转换记录")
 
-    offset = _calibrate_offset(reader, original_faces, records, store)
-    if offset is None:
-        return {}
+    # Validate the Part 21 label, not just its ordinal in the DATA section.
+    # A STEP reader may skip records or insert auxiliary entities.
+    by_label = None
 
-    n = original_faces.Size()
-    mapped: dict[int, StepFaceRecord] = {}
-    for face_id in range(1, n + 1):
-        position = face_id - offset - 1
-        if 0 <= position < len(records):
-            mapped[face_id] = records[position]
-    return mapped
+    def entity_for(eid):
+        nonlocal by_label
+        position = store.face_positions.get(eid)
+        if not position:
+            return None
+        if position <= step_model.NbEntities():
+            ent = step_model.Entity(position)
+            label = step_model.IdentLabel(ent) if ent is not None else -1
+            if label == eid or (label == 0 and store.entity_count == step_model.NbEntities()):
+                return ent
+        if by_label is None:
+            by_label = {}
+            for index in range(1, process.NbMapped() + 1):
+                obj = process.Mapped(index)
+                if obj is not None:
+                    label = step_model.IdentLabel(obj)
+                    if label in store.face_positions:
+                        by_label[label] = obj
+        return by_label.get(eid)
 
+    def indices(eid):
+        try:
+            ent = entity_for(eid)
+            if ent is None:
+                return set()
+            # TransferReader.ShapeResult only sees recorded results for this
+            # reader. Nested STEP faces are bound in the transient process.
+            shape = STEPConstruct.FindShape_s(process, ent)
+            if shape is None or shape.IsNull():
+                return set()
+            if shape.ShapeType() == TopAbs_FACE:
+                return {original_faces.FindIndex(shape)} - {0}
+            result = set()
+            it = TopExp_Explorer(shape, TopAbs_FACE)
+            while it.More():
+                idx = original_faces.FindIndex(it.Current())
+                if idx:
+                    result.add(idx)
+                it.Next()
+            return result
+        except (RuntimeError, ValueError, TypeError, IndexError):
+            # One malformed entity must not discard other exact bindings.
+            return set()
 
-def _bbox_contained(face: Face, bmin: Iterable[float], bmax: Iterable[float], tol: float) -> bool:
-    """True when the STEP boundary bbox sits inside the OCC face bbox.
-
-    The text boundary walk can miss seam/poly edges and therefore produce a
-    smaller bbox than OCC.  Containment is the reliable order check; exact
-    equality is not required.
-    """
-    try:
-        lo = tuple(float(x) for x in bmin)
-        hi = tuple(float(x) for x in bmax)
-    except (TypeError, ValueError):
-        return False
-    return all(float(face.bbox_min[k]) - tol <= lo[k] and
-               hi[k] <= float(face.bbox_max[k]) + tol for k in range(3))
+    # Shape healing can replace a face in the enclosing shell. Only a
+    # single-face shell and its single-shell model can identify all its pieces.
+    shell_sizes = Counter(rec.shell_id for rec in records)
+    owners = {}
+    for eid in store.order.get("SHELL_BASED_SURFACE_MODEL", []):
+        args = store.args[eid]
+        shells = _refs(args[1]) if len(args) > 1 else []
+        if len(shells) == 1:
+            owners.setdefault(shells[0], []).append(eid)
+    mapped = {}
+    conflicts = set()
+    for rec in records:
+        ids = indices(rec.face_id)
+        if shell_sizes[rec.shell_id] == 1:
+            ids.update(indices(rec.shell_id))
+            for owner in owners.get(rec.shell_id, ()):
+                ids.update(indices(owner))
+        for idx in ids:
+            if idx in mapped and mapped[idx].face_id != rec.face_id:
+                conflicts.add(idx)
+            else:
+                mapped[idx] = rec
+    result = {idx: rec for idx, rec in mapped.items() if idx not in conflicts}
+    if records and original_faces.Size() and not result:
+        raise RuntimeError("STEP 转换记录未命中任何几何面，已回退到包围盒匹配")
+    return result
 
 
 def _bbox_score(face: Face, bmin, bmax) -> float:
@@ -564,89 +559,50 @@ def _bbox_score(face: Face, bmin, bmax) -> float:
 
 def attach_step_face_names(model: Model, path: str, tol: float = 0.2, *,
                            transferred: dict[int, StepFaceRecord] | None = None) -> dict:
-    """Attach STEP/PowerMILL surface names to ``model.faces``.
-
-    Prefer the STEP entities tracked by OCC during import.
-    Fallback: validate STEP face order, then try bounding boxes.
-    Slow path: match every named STEP face to the closest OCC face bbox.
-
-    Returns a small statistics dict, also stored on ``model.name_info``.
-    """
+    """Preserve exact transfer results and recover only unbound faces."""
     stats = {"mode": "none", "records": 0, "named": 0, "matched": 0,
              "step_ids": 0, "ambiguous": 0, "bbox_checked": 0, "error": ""}
+    bound = {i: r for i, r in (transferred or {}).items() if i in model.faces}
+    exact_ids = {r.face_id for r in bound.values()}
+    stats.update(records=len(exact_ids), transferred=len(bound))
+    if bound:
+        stats["mode"] = "transfer"
+    faces = [f for f in model.faces.values() if f.id not in bound]
+    if faces:
+        try:
+            records = read_step_faces(path, compute_bounds=True, skip_bounds_for=exact_ids)
+        except Exception as exc:
+            stats["error"] = f"{type(exc).__name__}: {exc}"
+        else:
+            stats["records"] = len(records)
+            pending = [r for r in records if r.face_id not in exact_ids]
+            if pending:
+                stats["mode"] = "transfer+bbox" if bound else "bbox"
+                bound.update(_recover_by_bounds(faces, pending, tol, stats))
+
+    # Reverse lookup is single-valued only for entities that did not split.
     model.step_face_map.clear()
-    if transferred:
-        name_counts: dict[str, int] = {}
-        for rec in transferred.values():
-            key = rec.name.casefold()
-            name_counts[key] = name_counts.get(key, 0) + 1
-        model_name = Path(path).stem
-        for face_id, rec in transferred.items():
-            face = model.faces[face_id]
-            face.step_face_id = rec.face_id
-            model.step_face_map[rec.face_id] = face_id
-            if not face.name:
-                # Imported CAD shells can share a name across several faces.
-                # PowerMILL distinguishes those components by the STEP entity suffix.
-                face.name = (f"{rec.name}_{model_name}-{rec.face_id}"
-                             if name_counts[rec.name.casefold()] > 1 else rec.name)
-        if len(transferred) == len(model.faces):
-            named = sum(bool(face.name) for face in model.faces.values())
-            stats.update(mode="transfer", records=len(transferred), named=named,
-                         matched=len(transferred), step_ids=len(model.step_face_map))
-            model.name_info = stats
-            return stats
-        # Prefix faces may have no transferred entity. Keep the exact bindings
-        # and let the bbox fallback fill only the remaining faces below.
-        stats.update(mode="transfer+bbox", records=len(transferred),
-                     matched=len(transferred), step_ids=len(model.step_face_map))
-    try:
-        records = read_step_faces(path, compute_bounds=True)
-    except Exception as e:                       # never break model loading
-        stats["error"] = f"{type(e).__name__}: {e}"
-        model.name_info = stats
-        return stats
+    groups = {}
+    for idx, rec in bound.items():
+        groups.setdefault(rec.face_id, []).append(idx)
+    model.step_face_groups = {eid: tuple(sorted(ids)) for eid, ids in groups.items()}
+    model.step_face_map.update({eid: ids[0] for eid, ids in groups.items() if len(ids) == 1})
+    name_counts = Counter(bound[ids[0]].name.casefold() for ids in groups.values())
+    model_name = Path(path).stem
+    for idx, rec in bound.items():
+        face = model.faces[idx]
+        face.step_face_id = rec.face_id
+        if not face.name:
+            face.name = (f"{rec.name}_{model_name}-{rec.face_id}"
+                         if name_counts[rec.name.casefold()] > 1 else rec.name)
+    stats.update(named=sum(bool(f.name) for f in model.faces.values()), matched=len(bound),
+                 step_ids=len(groups), split_entities=sum(len(ids) > 1 for ids in groups.values()))
+    model.name_info = stats
+    return stats
 
-    stats["records"] = len(records)
-    if not records:
-        model.name_info = stats
-        return stats
 
-    faces = list(model.faces.values())
-    n = len(faces)
-    if not n:
-        model.name_info = stats
-        return stats
-
-    # Fast path: counts equal and every parsed STEP bbox is contained in the
-    # same-index OCC face bbox.  STEP boundary parsing can miss seam edges, so
-    # containment (not equality) is the correct signal.
-    if len(records) == n:
-        ok = True
-        checked = 0
-        contain_tol = max(tol, 1.0)
-        for idx, rec in enumerate(records):
-            if rec.bbox_min is None or rec.bbox_max is None:
-                continue
-            if not _bbox_contained(faces[idx], rec.bbox_min, rec.bbox_max, contain_tol):
-                ok = False
-                break
-            checked += 1
-        stats["bbox_checked"] = checked
-        if ok and checked >= min(5, n):
-            matched = 0
-            for idx, rec in enumerate(records):
-                face = faces[idx]
-                face.step_face_id = rec.face_id
-                model.step_face_map[rec.face_id] = face.id
-                if not face.name:
-                    face.name = rec.name
-                    matched += 1
-            stats.update(mode="order", named=sum(1 for f in faces if f.name), matched=matched,
-                         step_ids=len(model.step_face_map))
-            model.name_info = stats
-            return stats
-
+def _recover_by_bounds(faces, records, tol, stats):
+    """Only unique geometric matches can fill gaps in the transfer table."""
     # Each size or center component is a lower bound on the full score.
     # Keep the extra range needed for the runner-up ambiguity test.
     face_lo = np.asarray([face.bbox_min for face in faces], dtype=float)
@@ -661,12 +617,15 @@ def attach_step_face_names(model: Model, path: str, tol: float = 0.2, *,
         if rec.bbox_min is None or rec.bbox_max is None:
             continue
         lo, hi = np.asarray(rec.bbox_min, dtype=float), np.asarray(rec.bbox_max, dtype=float)
+        if np.array_equal(lo, hi):
+            continue  # A closed curve may have only one distinct vertex.
+        stats["bbox_checked"] += 1
         sizes_match = np.all(abs(face_sizes - (hi - lo)) <= size_limit, axis=1)
         candidate_ids = np.flatnonzero(sizes_match)
         centers_match = np.all(
             abs(face_centers[candidate_ids] - (hi + lo) * 0.5) <= center_limit, axis=1
         )
-        candidates = range(n) if math.isnan(tol) else candidate_ids[centers_match]
+        candidates = range(len(faces)) if math.isnan(tol) else candidate_ids[centers_match]
         best = None
         best_score = float("inf")
         second = float("inf")
@@ -687,18 +646,10 @@ def attach_step_face_names(model: Model, path: str, tol: float = 0.2, *,
             continue
         by_face.setdefault(best.id, []).append(rec)
 
-    matched = 0
+    recovered = {}
     for face_id, recs in by_face.items():
         if len(recs) != 1:
             stats["ambiguous"] += 1
             continue
-        face = model.faces[face_id]
-        face.step_face_id = recs[0].face_id
-        model.step_face_map[recs[0].face_id] = face.id
-        if not face.name:
-            face.name = recs[0].name
-            matched += 1
-    stats.update(mode="bbox", named=sum(1 for f in faces if f.name), matched=matched,
-                 step_ids=len(model.step_face_map))
-    model.name_info = stats
-    return stats
+        recovered[face_id] = recs[0]
+    return recovered
