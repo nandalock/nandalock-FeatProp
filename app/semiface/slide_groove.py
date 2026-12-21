@@ -788,6 +788,57 @@ class SlideFrame:
         return float(c @ self.D), float(c @ self.A), float(c @ self.B)
 
 
+def frame_to_dict(frame: SlideFrame) -> dict:
+    """Serializable geometry snapshot used by clearance linkage."""
+    return {
+        "seed": int(frame.seed),
+        "D": [round(float(x), 6) for x in frame.D],
+        "A": [round(float(x), 6) for x in frame.A],
+        "B": [round(float(x), 6) for x in frame.B],
+        "d_min": round(float(frame.d_min), 6),
+        "d_max": round(float(frame.d_max), 6),
+        "a_min": round(float(frame.a_min), 6),
+        "a_max": round(float(frame.a_max), 6),
+        "b_floor": round(float(frame.b_floor), 6),
+        "b_top": round(float(frame.b_top), 6),
+        "floor_faces": [int(x) for x in frame.floor_faces],
+        "wall_faces": [int(x) for x in frame.wall_faces],
+        "end_wall_faces": [int(x) for x in frame.end_wall_faces],
+        "guide_d_min": None if frame.guide_d_min is None else round(float(frame.guide_d_min), 6),
+        "mode": frame.mode,
+        "axis_source": frame.axis_source,
+        "confidence": round(float(frame.confidence), 4),
+        "width_margin": round(float(frame.width_margin), 6),
+        "length_margin": round(float(frame.length_margin), 6),
+        "top_margin": round(float(frame.top_margin), 6),
+        "hole_opening_depth": round(float(frame.hole_opening_depth), 6),
+        "flags": {str(k): bool(v) for k, v in frame.flags.items()},
+    }
+
+
+def frame_from_dict(data: dict) -> SlideFrame:
+    return SlideFrame(
+        seed=int(data.get("seed", 0)),
+        D=unit(data["D"]), A=unit(data["A"]), B=unit(data["B"]),
+        d_min=float(data["d_min"]), d_max=float(data["d_max"]),
+        a_min=float(data["a_min"]), a_max=float(data["a_max"]),
+        b_floor=float(data["b_floor"]), b_top=float(data["b_top"]),
+        floor_faces=list(data.get("floor_faces") or ()),
+        wall_faces=list(data.get("wall_faces") or ()),
+        end_wall_faces=list(data.get("end_wall_faces") or ()),
+        axis_source=str(data.get("axis_source") or ""),
+        axis_evidence={},
+        confidence=float(data.get("confidence", 0.0)),
+        width_margin=float(data.get("width_margin", 0.25)),
+        length_margin=float(data.get("length_margin", 0.5)),
+        top_margin=float(data.get("top_margin", 0.5)),
+        hole_opening_depth=float(data.get("hole_opening_depth", 2.0)),
+        guide_d_min=None if data.get("guide_d_min") is None else float(data["guide_d_min"]),
+        mode=str(data.get("mode") or "lateral"),
+        flags=dict(data.get("flags") or {}),
+    )
+
+
 def _extend_range(lo: float, hi: float, a: float, b: float) -> tuple[float, float]:
     return min(lo, a), max(hi, b)
 
@@ -1412,6 +1463,151 @@ def _slide_chamfer(m: Model, fid: int, params: dict) -> bool:
     return bool(np.all(alignment >= np.cos(np.radians(sp.get("chamfer_normal_deg", 8.0)))))
 
 
+SLIDE_LINK_DEFAULTS = {
+    "max_chamfer_width_ratio": 0.15,
+    "extension_length_ratio": 0.35,
+    "extension_width_ratio": 0.08,
+    "extension_depth_ratio": 0.08,
+    "extension_length_width_factor": 6.0,
+    "extension_cross_width_factor": 4.0,
+    "horizontal_width_jump_ratio": 2.2,
+    "max_main_face_area_ratio": 0.10,
+    "max_face_span_ratio": 2.2,
+    "horizontal_n_tol": 0.90,
+    "horizontal_flat_n_tol": 0.70,
+    "large_horizontal_length_ratio": 0.10,
+    "large_horizontal_width_ratio": 0.10,
+    "large_horizontal_width_factor": 4.0,
+    "transition_scale_factor": 6.0,
+    "transition_small_ratio": 0.15,
+    "transition_narrow_width_factor": 1.5,
+    "transition_narrow_ratio": 0.05,
+    "transition_narrow_long_factor": 8.0,
+    "transition_narrow_long_ratio": 0.20,
+    "transition_edge_share_ratio": 0.20,
+    "weak_corner_width_factor": 4.0,
+    "weak_slide_area_width_factor": 2.5,
+    "seed_width_min_ratio": 0.005,
+    "seed_width_max_ratio": 0.10,
+    "relaxed_min_support_edge_length": 0.05,
+    "relaxed_max_width_length_ratio": 20.0,
+    "relaxed_min_length": 0.05,
+    "relaxed_min_section_ratio": 0.25,
+    "relaxed_line_residual_abs": 0.5,
+    "relaxed_line_residual_width_ratio": 0.35,
+    "relaxed_round_residual_abs": 0.5,
+    "relaxed_round_residual_radius_ratio": 0.35,
+    "relaxed_max_setback_width_ratio": 20.0,
+    "pending_min_fit_quality": 0.60,
+}
+
+
+def slide_link_config(params: dict) -> dict:
+    cfg = dict(SLIDE_LINK_DEFAULTS)
+    cfg.update((params.get("features", {}).get("避空面", {}).get("slide_linkage") or {}))
+    return cfg
+
+
+def frame_scale(frame: SlideFrame) -> tuple[float, float, float]:
+    """Return (min positive slot dimension, max dimension, cross-section area)."""
+    dims = [float(x) for x in (frame.width, frame.length, frame.depth) if float(x) > 1e-6]
+    if not dims:
+        dims = [1.0]
+    products = [a * b for a, b in ((frame.width, frame.length),
+                                   (frame.width, frame.depth),
+                                   (frame.length, frame.depth)) if a > 1e-6 and b > 1e-6]
+    cross = min(products) if products else max(dims) ** 2
+    return min(dims), max(dims), cross
+
+
+def frame_spans(frame: SlideFrame, face) -> list[float]:
+    pts = points_of(face)
+    return [float(np.ptp(pts @ frame.D)), float(np.ptp(pts @ frame.A)),
+            float(np.ptp(pts @ frame.B))]
+
+
+def _relaxed_chamfer_cp(params: dict, link: dict) -> dict:
+    from .chamfer import chamfer_config
+    cp = chamfer_config(params)
+    cp.update({
+        "min_support_edge_length": float(link["relaxed_min_support_edge_length"]),
+        "support_edge_ratio": 0.0,
+        "max_width_length_ratio": float(link["relaxed_max_width_length_ratio"]),
+        "min_length": float(link["relaxed_min_length"]),
+        "min_section_ratio": float(link["relaxed_min_section_ratio"]),
+        "min_boundary_bend_deg": 0.0,
+        "line_residual_abs": float(link["relaxed_line_residual_abs"]),
+        "line_residual_width_ratio": float(link["relaxed_line_residual_width_ratio"]),
+        "round_residual_abs": float(link["relaxed_round_residual_abs"]),
+        "round_residual_radius_ratio": float(link["relaxed_round_residual_radius_ratio"]),
+        "max_setback_width_ratio": float(link["relaxed_max_setback_width_ratio"]),
+    })
+    return cp
+
+
+def _chamfer_detail(category: str, reason: str, metric: dict | None = None) -> dict:
+    out = {"category": category, "reason_code": reason}
+    if metric:
+        out.update({
+            "type": metric.get("type"),
+            "width": None if metric.get("width") is None else round(float(metric["width"]), 3),
+            "length": None if metric.get("length") is None else round(float(metric["length"]), 3),
+            "fit_quality": None if metric.get("fit_quality") is None else round(float(metric["fit_quality"]), 3),
+            "width_cv": None if metric.get("width_cv") is None else round(float(metric["width_cv"]), 3),
+            "angles_deg": ([round(float(x), 2) for x in metric["angles_deg"]]
+                           if metric.get("angles_deg") else None),
+            "radius": None if metric.get("radius") is None else round(float(metric["radius"]), 3),
+            "convex": bool(metric.get("convex")) if metric.get("convex") is not None else None,
+            "support_a": [int(x) for x in metric.get("support_a") or ()],
+            "support_b": [int(x) for x in metric.get("support_b") or ()],
+        })
+    return out
+
+
+def collect_boundary_chamfers(m: Model, frame: SlideFrame, faces, params: dict,
+                              labels: dict | None = None) -> dict:
+    """Re-evaluate chamfer candidates on every boundary neighbour of the slide."""
+    from .chamfer import measure_chamfer_face
+    link = slide_link_config(params)
+    included = {int(f) for f in faces if int(f) in m.faces}
+    floor = set(frame.floor_faces)
+    min_scale, _, cross = frame_scale(frame)
+    max_width = min_scale * float(link["max_chamfer_width_ratio"])
+    relaxed_cp = _relaxed_chamfer_cp(params, link)
+    boundary = sorted({nb for f in included for nb in m.neighbors(f) if nb not in included})
+    reliable, pending, details = set(), set(), {}
+    for fid in boundary:
+        face = m.faces[fid]
+        if fid in floor:
+            continue
+        if face.outer_wall:
+            continue
+        if _hole_opening(m, face, frame, params):
+            continue
+        if labels and labels.get(fid) is not None:
+            continue
+        if face.area > cross * float(link["max_main_face_area_ratio"]):
+            continue
+        strict = measure_chamfer_face(m, params, fid, include_outer=False)
+        if strict and strict.get("width") is not None and float(strict["width"]) <= max_width:
+            reliable.add(fid)
+            details[str(fid)] = _chamfer_detail("reliable", "STRICT_CHAMFER", strict)
+            continue
+        relaxed = measure_chamfer_face(m, params, fid, cp_override=relaxed_cp,
+                                       include_outer=False)
+        if (relaxed and relaxed.get("width") is not None
+                and float(relaxed["width"]) <= max_width
+                and float(relaxed.get("fit_quality", 0.0)) >= float(link["pending_min_fit_quality"])):
+            pending.add(fid)
+            details[str(fid)] = _chamfer_detail("pending", "RELAXED_CHAMFER_REVIEW", relaxed)
+            continue
+        if _slide_chamfer(m, fid, params):
+            pending.add(fid)
+            details[str(fid)] = _chamfer_detail("pending", "LEGACY_BEVEL_REVIEW")
+    return {"reliable": sorted(reliable), "pending": sorted(pending),
+            "details": details, "boundary_faces": boundary}
+
+
 # ------------------------------------------------------------------ 截面/滑动空间
 
 
@@ -1869,6 +2065,21 @@ def analyze_slide(m: Model, result, faces, params: dict) -> dict:
     caps = {i for i in included if plan.get(i) == ("in", "SLIDE_SWEEP_CAP")}
     chamfers = hole_chamfers | {fid for fid in included if fid not in frame.floor_faces
                                 and _slide_chamfer(m, fid, params)}
+    inside_reliable = chamfers - hole_chamfers
+    cache_key = tuple(sorted(included))
+    cached = ctx.get("_boundary_chamfer_cache")
+    if not cached or cached.get("key") != cache_key:
+        cached = {"key": cache_key,
+                  "result": collect_boundary_chamfers(m, frame, included, params)}
+        ctx["_boundary_chamfer_cache"] = cached
+    boundary = cached["result"]
+    boundary_reliable = set(boundary["reliable"]) - hole_chamfers
+    reliable = sorted(inside_reliable | boundary_reliable)
+    pending = sorted(set(boundary["pending"]) - set(reliable) - hole_chamfers)
+    candidate_details = dict(boundary["details"])
+    for fid in sorted(inside_reliable):
+        candidate_details.setdefault(str(fid), _chamfer_detail(
+            "reliable", "SLIDE_INCLUDED_CHAMFER"))
     guide_walls = [f for f in frame.wall_faces if f in included]
     floor_ids = [f for f in frame.floor_faces if f in included]
     end_ids = [f for f in frame.end_wall_faces if f in included]
@@ -1891,6 +2102,11 @@ def analyze_slide(m: Model, result, faces, params: dict) -> dict:
         "floor_faces": floor_ids,
         "slide_body_faces": sorted(included - chamfers),
         "chamfer_faces": sorted(chamfers),
+        "hole_chamfer_faces": sorted(hole_chamfers),
+        "reliable_chamfer_faces": reliable,
+        "pending_chamfer_faces": pending,
+        "chamfer_candidate_details": candidate_details,
+        "slide_frame": frame_to_dict(frame),
         "profile_rejections": ctx.get("profile_rejections", {}),
         "swept_profile_faces": sorted(profiles),
         "sweep_end_faces": sorted(caps),

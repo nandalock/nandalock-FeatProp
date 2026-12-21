@@ -1,5 +1,7 @@
 # SemiFace 半自动面标注服务
 
+[特征传播与阻断规则表](./FeatProp-特征传播与阻断规则.xlsx) 汇总 PowerCAM 的选面顺序、种子要求、扩散边界、加工归层和默认阈值。业务定义见[模具特征判定准则](docs/模具特征判定准则.md)。
+
 版本：0.1.1（见 `VERSION.txt`）
 
 SemiFace 是一个本地运行的半自动特征标注引擎。人在 PowerMill 里点一个种子面，服务按几何规则把整个特征“长”出来并自动填写属性卡；特征类型由人判断，必要时微调。
@@ -50,6 +52,7 @@ SemiFace\
 - 索引：`docs/features/README.md`
 - [行位槽种子识别、相似搜索与扩散](docs/README-行位槽种子搜索与扩散.md)
 - [镶件位种子识别、分层扩散与凹虎口区分](docs/README-镶件位种子搜索与扩散.md)
+- [倒角面识别与加工归层](docs/README-倒角面识别与扩散.md)
 - [虎口种子搜索、独立配对与扩散](docs/features/虎口.md)
 - 面 ID / PowerMILL 名称：`docs/features/面ID与PowerMILL名称.md`
 - 拓扑封闭：`docs/features/拓扑封闭.md`

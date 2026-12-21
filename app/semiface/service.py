@@ -67,10 +67,21 @@ class SeedSearchReq(BaseModel):
     include_labeled: bool = False
 
 
+class ClearanceSeedsReq(BaseModel):
+    seed_face: int | None = None
+
+
+class ClearanceExpandReq(BaseModel):
+    seeds: list[int]
+    include_local_relief: bool = True
+    removed_seeds: list[int] = []
+
+
 class GlobalRunnerExpandReq(BaseModel):
     seed_face: int
     seeds: list[int] = []
     manual: bool = False
+    manual_seeds: list[int] | None = None
 
 
 class GlobalGateExpandReq(BaseModel):
@@ -79,6 +90,22 @@ class GlobalGateExpandReq(BaseModel):
 
 class AutoSeedReq(BaseModel):
     feature_type: str
+
+
+class ChamferRecognizeReq(BaseModel):
+    mode: str = "whole"
+    seed_face: int | None = None
+    include_glue: bool = False
+    types: list[str] = ["斜倒角", "圆倒角"]
+
+
+class ChamferEditReq(BaseModel):
+    group_id: str | None = None
+    add: list[int] = []
+    remove: list[int] = []
+    select_groups: list[str] = []
+    deselect_groups: list[str] = []
+    reset: bool = False
 
 
 class ExportReq(BaseModel):
@@ -155,6 +182,21 @@ def insert_seeds(mid: str, req: SeedSearchReq):
     return _call(find_insert_seeds, s.m, req.seed_face, s.params, s.labels)
 
 
+@app.get("/models/{mid}/clearance/status")
+def clearance_status(mid: str):
+    return _ok(_s(mid).clearance_status())
+
+
+@app.post("/models/{mid}/clearance/seeds")
+def clearance_seeds(mid: str, req: ClearanceSeedsReq):
+    return _call(_s(mid).find_clearance_seeds, req.seed_face)
+
+
+@app.post("/models/{mid}/clearance/expand")
+def clearance_expand(mid: str, req: ClearanceExpandReq):
+    return _call(_s(mid).grow_clearances, req.seeds, req.removed_seeds, req.include_local_relief)
+
+
 @app.post("/models/{mid}/slide/seeds")
 def slide_seeds(mid: str, req: SeedSearchReq):
     s = _s(mid)
@@ -168,11 +210,7 @@ def auto_seeds(mid: str, req: AutoSeedReq):
         seed = find_runner_start(s.m, s.params, s.labels)
         result = find_runner_seeds(s.m, seed, s.params, s.labels)
     elif req.feature_type == "虎口":
-        try:
-            result = find_tiger_seeds(s.m, None, s.params, s.labels, s.text_groups)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        seed = result["seed_face"]
+        raise HTTPException(400, "请先在 PowerMill 点选凸虎口台顶或凹虎口底面，再找虎口种子。")
     elif req.feature_type in ("行位槽", "镶件位"):
         search = find_insert_seeds if req.feature_type == "镶件位" else find_slide_seeds
         try:
@@ -185,6 +223,38 @@ def auto_seeds(mid: str, req: AutoSeedReq):
     result["auto_seed"] = seed
     result["feature_type"] = req.feature_type
     return _ok(result)
+
+
+@app.post("/models/{mid}/chamfer/recognize")
+def chamfer_recognize(mid: str, req: ChamferRecognizeReq):
+    return _call(_s(mid).recognize_chamfers, req.mode, req.seed_face,
+                 req.include_glue, req.types)
+
+
+@app.get("/models/{mid}/chamfer")
+def chamfer_state(mid: str):
+    return _ok(_s(mid).chamfer_view())
+
+
+@app.post("/models/{mid}/chamfer/edit")
+def chamfer_edit(mid: str, req: ChamferEditReq):
+    return _call(_s(mid).edit_chamfers, req.group_id, req.add, req.remove,
+                 req.select_groups, req.deselect_groups, req.reset)
+
+
+@app.post("/models/{mid}/chamfer/confirm")
+def chamfer_confirm(mid: str):
+    return _call(_s(mid).confirm_chamfers)
+
+
+@app.post("/models/{mid}/chamfer/discard")
+def chamfer_discard(mid: str):
+    return _call(_s(mid).discard_chamfers)
+
+
+@app.post("/models/{mid}/chamfer/restore")
+def chamfer_restore(mid: str):
+    return _call(_s(mid).restore_last_chamfer_confirm)
 
 
 @app.get("/models/{mid}/global")
@@ -230,7 +300,7 @@ def discard_global_tigers(mid: str):
 
 @app.post("/models/{mid}/global/inserts/expand")
 def expand_global_inserts(mid: str, req: GlobalRunnerExpandReq):
-    return _call(_s(mid).expand_global_inserts, req.seed_face, req.seeds, req.manual)
+    return _call(_s(mid).expand_global_inserts, req.seed_face, req.seeds, req.manual, req.manual_seeds)
 
 
 @app.post("/models/{mid}/global/inserts/confirm")

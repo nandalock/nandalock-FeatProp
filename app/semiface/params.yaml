@@ -1,9 +1,9 @@
 # 半自动标注 · 特征传播参数字典
 # 单位：mm / 度。拔模方向默认 +Z。
 # 所有阈值改这里，不改代码；每次改动请递增 params_version。
-# v0.2：按《Kimi-半自动标注种子规则_v0_2.xlsx》对齐层名、阈值与穿越规则。
-params_version: "0.4.47"
-rule_version: "v0.7.10"
+# 规则速查见仓库根目录《FeatProp-特征传播与阻断规则.xlsx》。运行时以本文件和特征规则代码为准。
+params_version: "0.4.64"
+rule_version: "v0.7.29"
 
 pull_direction: [0, 0, 1]
 
@@ -35,7 +35,53 @@ slope:
   vertical_max: 0.1
   steep_max: 20.0
   shallow_max: 89.0
-  chamfer_max_width: 3.0       # 倒角/过渡面最大宽度（面积/最长边）；不限曲面类型（v0.2）
+  chamfer_max_width: 3.0       # 旧版坡度候选宽度（面积/最长边）；仅供候选提示，不直接进导出层
+
+# ---------- 倒角面半自动识别与加工归层 ----------
+chamfer:
+  min_face_area: 0.02               # 参与候选筛选的最小面面积 mm²
+  max_face_area_ratio: 0.02         # 候选单面面积 / 全模面积上限（排除整块功能面/分型大面）
+  min_support_edge_length: 0.5      # 两侧支撑边最小共边长度 mm
+  support_edge_ratio: 0.25          # 较短支撑边 / 最长支撑边下限
+  max_side_edge_skew_deg: 35.0      # 两条支撑侧边的最大夹角
+  min_side_opposition: 0.15         # 两侧方向向量的最小反向程度（取负）
+  max_width_length_ratio: 3.0       # 截面宽度 / 面沿棱长度上限
+  min_length: 0.5                   # 沿棱方向最小长度 mm
+  inside_width_margin_ratio: 0.05   # 面点落在两侧支撑之间判断的边距比例
+  min_inside_ratio: 0.5             # 面点落在两侧支撑之间的最小比例
+  section_count: 5                  # 沿棱方向采样横截面数
+  section_margin_ratio: 0.12        # 端部避让比例，避免端面短边干扰
+  line_residual_abs: 0.08           # 直线拟合最大残差 mm
+  line_residual_width_ratio: 0.06   # 直线拟合残差 / 截面弦长
+  round_residual_abs: 0.08          # 圆弧拟合最大残差 mm
+  round_residual_radius_ratio: 0.06 # 圆弧拟合残差 / 半径（与弦长取大）
+  round_improvement_ratio: 0.35     # 圆拟合残差需明显小于直线残差才判圆倒角
+  round_max_radius_chord_ratio: 25.0  # 圆倒角拟合半径 / 弦长上限（避免直线拟合成巨大圆）
+  min_radius: 0.05                  # 圆倒角最小拟合半径 mm
+  min_boundary_bend_deg: 3.0        # 斜倒角至少一侧支撑边需有真实折边
+  max_setback_width_ratio: 8.0      # 还原锐角点到支撑端点退让量 / 弦长上限
+  min_section_ratio: 0.5            # 有效截面 / 采样截面数下限
+  dimension_rel_tol: 0.35           # 连续带截面宽度相对容差
+  dimension_abs_tol: 0.5            # 连续带截面宽度绝对容差 mm
+  angle_abs_tol_deg: 8.0            # 连续带截面角度容差 °
+  radius_rel_tol: 0.35              # 连续带圆弧半径相对容差
+  radius_abs_tol: 0.5               # 连续带圆弧半径绝对容差 mm
+  seed_rel_tol: 0.30                # 参考种子相似筛选：尺寸相对容差
+  seed_abs_tol: 0.5                 # 参考种子相似筛选：尺寸绝对容差 mm
+  seed_angle_tol_deg: 8.0           # 参考种子相似筛选：截面角度容差 °
+  decision_min_fit_quality: 0.6     # 自动纳入所需的最小截面拟合质量
+  decision_max_width_cv: 0.8        # 自动纳入允许的沿棱截面宽度变异上限
+  exposure_samples: 7               # 局部外露射线探测采样点数
+  exposure_min_distance: 1.5        # 外露探测最小距离 mm
+  exposure_max_distance: 25.0       # 外露探测最大距离 mm
+  exposure_width_factor: 2.5        # 外露探测距离 / 带宽
+  exposed_open_ratio: 0.5           # 判定外露所需的最小开放射线比例
+  exposure_epsilon: 0.001           # 射线起点沿法向偏移 mm
+  outer_bbox_tolerance: 0.1         # 候选面贴近全模包围盒的外围判定容差 mm（配合局部外露射线）
+  outer_support_bbox_tolerance: 0.1 # 相邻支撑面贴近全模包围盒的外围辅助容差 mm
+  connector_max_width_factor: 3.0   # 转角连接面最大尺寸 / 倒角带带宽
+  connector_max_area_ratio: 1.0     # 连接面面积 / 所属带主体面积上限
+  connector_min_shared_ratio: 0.25  # 连接面需达到的最小共边比例
 
 # ---------- 各特征规则包 ----------
 features:
@@ -50,13 +96,16 @@ features:
     floor_band_ratio: 0.3      # 底面识别：zmax ≤ 区域 zmin + 深度×此比例
   镶件位:
     min_seed_area: 6.0          # mm²，仅自动搜索
+    tilt_similarity_deg: 3.0    # 手选斜底找同类时，允许的倾角差
     max_floor_area_ratio: 0.08  # 排除整块分型面
     wall_draft_deg: 20.0
+    wall_continuation_max_deg: 45.0  # 高处续接侧壁的局部最大偏斜角，相对竖直壁
     bridge_width: 4.0           # 底圆角/倒角的最大投影过渡宽度 mm
     max_step_ratio: 3.0         # 单台阶相对底面面积上限
     max_faces: 180
     min_roundness: 0.92         # 圆形预留标记 4πA/L²
     max_fixing_area_ratio: 0.30
+    max_opening_fraction: 0.45  # 仅剩圆孔口时，孔截面占补回该孔后底面积的上限
     min_boundary_coverage: 0.85
     min_wall_directions: 3
     min_wall_separation_deg: 42.0
@@ -64,6 +113,20 @@ features:
     review_margin: 12
     weights: {support: 30, opposed: 15, fixing: 35, steps: 15, repeated_fixing: 5}
     tiger_weights: {opposed: 15, taper: 35, outer: 15, rim: 15}
+    open_seat:
+      outside_band: 0.05       # 外侧支撑面到模具外框的距离 / 模具短边
+      exit_reach: 0.35         # 开放边到外壁允许跨越的倒角宽度 / 底面短边
+      min_exit_span: 0.25      # 同一方向开口总长 / 底面短边
+      min_wall_span: 0.20      # 主壁沿底面的跨度 / 底面短边
+      wall_end_ratio: 0.20     # 主壁端部被外沿倒角裁切的最大比例
+      normal_tolerance: 12     # 竖壁偏角、导向壁平行度和转角容差（度）
+      min_depth_ratio: 0.08
+      full_depth_ratio: 0.40
+      height_samples: 5
+      slide_weights: {guide_pair: 20, section: 25, guide_step: 25, sliding: 30}
+      side_weights: {support: 20, fixing: 25, side_fixing: 10, height: 15, vertical: 10, steps: 10, boundary: 10}
+      corner_weights: {support: 15, fixing: 30, side_fixing: 15, height: 15, vertical: 10, steps: 5, boundary: 10}
+      min_similarity: 0.70
   行位槽:
     min_aspect: 2.5            # 盲槽兜底/推荐：槽口长宽比 ≥ 此值
     # ---- 框架推断 ----
@@ -239,8 +302,34 @@ features:
       base_plane_min_area: 1.0     # 基准面最小面积 mm²
   流道:
     radius_range: [0.5, 10.0]
+    fragment_channel:           # 多面拼成的带圆角 U 槽，仅在相切连通域内量横截面
+      enabled: true
+      min_faces: 5
+      max_faces: 600
+      max_section_faces: 16
+      max_area_ratio: 0.15
+      max_face_area_ratio: 8.0  # 最大单面面积 / 槽宽²，防止相切到宽分型平台
+      wall_nz: 0.42
+      floor_nz: 0.90
+      min_wall_share: 0.35
+      max_floor_share: 0.32
+      opposite_dot: 0.80
+      depth_ratio: [0.25, 2.5]
+      rim_offset_ratio: 0.65
+      min_round_drop: 0.04
+      probe_walls: 14
+      stations: [0.23, 0.49, 0.77]
+      min_stations: 2
+      required_pairs: 2
+      min_run_ratio: 0.75
+      width_variation: 0.35
+      patch_height_ratio: 0.35 # 一圈过渡带的高度 / 槽深
+      patch_span_ratio: 3.0    # 拼片跨度 / 槽宽
+      patch_contact_share: 0.4 # 与已确认槽体共边占过渡带边界的比例
+      sliver_width_ratio: 0.05 # 独立残片最大跨度 / 槽宽
     wrap_range_deg: [110.0, 250.0]
     axis_horizontal_max_nz: 0.26   # 轴线 |Z 分量| ≤ 此值视为沿 XY 延伸
+    auto_spline_normal_span: 0.9  # 自动找圆槽前按横向法向跨度预筛
     profile_support_fraction: 0.5 # 敞口样条槽有槽唇支持的圆弧截面比例
     seed_min_wrap_deg: 30.0       # 工程师点选的种子允许的最小圆弧包角
     seed_profile_support_fraction: 0.25  # 种子局部截面支持比例
@@ -317,10 +406,16 @@ features:
     max_global_gate_face_count: 80    # 全局水口单组面数上限
     max_global_gate_width_radius_ratio: 8.0  # 全局水口单组宽度 / 流道半径上限
   刻字:
-    depth_range: [0.03, 1.0]   # 用户确认：刻字高度 < 1mm
-    face_max_area: 25.0        # 刻字小面面积上限
-    face_max_dim: 8.0          # 刻字小面最大尺寸
-    merge_gap: 5.0             # 字符簇间 XY 间距 ≤ 此值合并为同一刻字特征
+    depth_range: [0.03, 1.0]   # 相对承载平面的凹入深度，含上限。下限用于过滤几何噪声
+    face_max_area: 25.0        # 共面拼合后单笔画底面积上限 mm²
+    face_max_dim: 8.0          # 笔画在局部平面内的最大尺寸 mm
+    plane_tol: 0.01            # 拼面和字口共面容差 mm
+    normal_tol_deg: 3.0        # 字底平行、侧壁垂直角度容差
+    compactness_max: 0.60      # 4π×底面积/周长²，过滤圆孔、方坑等紧凑凹槽
+    merge_gap: 5.0             # 同一承载面内笔画间距上限 mm
+    gap_size_ratio: 0.50       # 间距同时不超过较大笔画尺寸的这一比例
+    line_overlap: 0.65         # 允许较宽字距时，两个短组至少重叠这一比例的字高
+    depth_tol: 0.03            # 同一组笔画最大深度差 mm
   胶位面:
     large_flat_area_ratio: 0.08   # 面积 ≥ 全模面积×此比例的水平平面，视为疑似分型面，停止
     max_bend_deg: 90.0            # 相邻面二面角超过此值即停止
@@ -334,8 +429,117 @@ features:
     relief_depth_range: null   # 待定：泄气段深度范围，按厂内标准填写
     parallel_tol_deg: 5.0      # 曲面排气口槽底与分型面平行容差
   避空面:
-    offset_range: null         # 待定：相对接触面下沉量范围，按厂内标准填写
-    normal_tol_deg: 5.0        # 同组法向容差
+    normal_tol_deg: 5.0        # 显式配置下沉范围时兼容平行面模式
+    offset_range: null         # 外围台阶同一横截面的竖向落差范围 mm，空值按模具短边自适应
+    edge_band_ratio: 0.026     # 到外沿的最大距离 / 模具短边
+    max_step_ratio: 0.015      # 薄立壁的最大厚度 / 短边
+    min_band_area_ratio: 0.002 # 退让带主面面积 / 短边平方
+    min_band_nz: 0.81          # 近水平带面法向 Z 分量绝对值下限
+    wall_nz: 0.22              # 立壁法向 Z 分量绝对值上限
+    max_turn_deg: 20           # 相邻带面允许的切向变化
+    axis_max_nz: 0.60          # 侧向圆槽轴线 Z 分量绝对值上限
+    cylinder_error_ratio: 0.035
+    local_relief:              # 常规避空扩散后的局部退让复核
+      max_span_ratio: 0.30     # 整个局部开口的最大水平跨度 / 模具短边
+      max_span_depth: 3.0      # 水平跨度 / 局部立壁高度
+      max_bevel_depth: 0.25    # 边缘倒角带宽 / 局部立壁高度
+      min_wall_turn_deg: 30    # 至少两个不同方向的围壁
+      hole_center_ratio: 0.10  # 允许的外弧偏心距 / 孔口半径
+      hole_wall_radius_ratio: [1.20, 3.5]  # 外弧半径 / 孔口半径
+      hole_wall_arc_deg: [45, 300]  # 部分围合的退让壁，排除完整沉孔
+      hole_span_radius: 4.0    # 孔周平台最大跨度 / 外弧半径
+      hole_bevel_radius: 0.40  # 孔口倒角最大轴向深度 / 孔口半径
+    bevel_angle_deg: [28, 62]
+    similarity_ratio: 1.6     # 同类候选的落差或带宽最大倍率
+    slide_linkage:             # 行位槽边界倒角收集与避空连续扩散
+      max_chamfer_width_ratio: 0.15      # 可靠倒角带宽 / 槽体最小尺寸上限
+      extension_length_ratio: 0.35       # 运动方向延伸 / 槽长（按局部宽度和槽长取大）
+      extension_width_ratio: 0.08        # 横向延伸 / 槽宽
+      extension_depth_ratio: 0.08        # 槽深方向延伸 / 槽深
+      extension_length_width_factor: 6.0 # 运动方向按局部带宽放宽的倍数
+      extension_cross_width_factor: 4.0  # 横向/槽深按局部带宽放宽的倍数
+      horizontal_width_jump_ratio: 2.2   # 近水平面相对当前带宽的突增上限
+      max_main_face_area_ratio: 0.10     # 大面积主体面 / 槽体最小截面积
+      max_face_span_ratio: 2.2           # 单面最大跨度 / 槽体最大尺寸
+      horizontal_n_tol: 0.90             # 相对槽体导引轴的水平面法向上限
+      horizontal_flat_n_tol: 0.70        # 近水平过渡面的法向上限
+      large_horizontal_length_ratio: 0.10 # 大水平面沿运动方向跨度 / 槽长
+      large_horizontal_width_ratio: 0.10  # 大水平面横向跨度 / 槽宽
+      large_horizontal_width_factor: 4.0  # 窄过渡面允许带宽 / 局部倒角宽度
+      transition_scale_factor: 6.0       # 弱过渡面最大尺寸 / 局部倒角宽度
+      transition_small_ratio: 0.15       # 弱过渡面小尺寸 / 槽体最小尺寸
+      transition_narrow_width_factor: 1.5 # 狭长过渡面厚度 / 局部倒角宽度
+      transition_narrow_ratio: 0.05      # 狭长过渡面厚度 / 槽体最小尺寸
+      transition_narrow_long_factor: 8.0 # 狭长过渡面长度 / 局部倒角宽度
+      transition_narrow_long_ratio: 0.20 # 狭长过渡面长度 / 槽体最小尺寸
+      transition_edge_share_ratio: 0.20  # 过渡面接触边 / 其最大尺寸
+      weak_corner_width_factor: 4.0      # 单侧强证据小转角允许尺寸 / 当前带宽
+      weak_slide_area_width_factor: 2.5  # 槽口过渡面估算宽度 / 当前带宽
+      seed_width_min_ratio: 0.005        # 无严格度量时的种子带宽 / 槽体最小尺寸
+      seed_width_max_ratio: 0.10         # 种子带宽估算上限 / 槽体最小尺寸
+      relaxed_min_support_edge_length: 0.05
+      relaxed_max_width_length_ratio: 20.0
+      relaxed_min_length: 0.05
+      relaxed_min_section_ratio: 0.25
+      relaxed_line_residual_abs: 0.5
+      relaxed_line_residual_width_ratio: 0.35
+      relaxed_round_residual_abs: 0.5
+      relaxed_round_residual_radius_ratio: 0.35
+      relaxed_max_setback_width_ratio: 20.0
+      pending_min_fit_quality: 0.60      # 待复核边界倒角的最小截面有效比例
+    region_expansion:          # 外围退让带/行位槽边界延续与小转角
+      continuation_normal_tol: 0.95        # 同法向拆分带延续：法向点积下限
+      continuation_max_nz: 0.85            # 延续面 |法向 Z| 上限（排除水平大面）
+      continuation_max_width_factor: 1.30  # 延续面带宽 / 槽体短边薄壁宽度
+      tangent_max_fold_deg: 8.0            # 切向共边最大折角（取补角后）
+      tangent_strip_width_factor: 1.10     # 内部切向窄过渡面带宽 / 薄壁宽度
+      tangent_transition_max_nz: 0.90      # 内部切向窄过渡面 |法向 Z| 上限
+      tangent_long_edge_min_ratio: 0.50    # 两条主要长边：第二长边 / 最长边下限
+      tangent_long_edge_perimeter_share: 0.50 # 两条长边合计 / 候选面周长占比下限
+      tangent_short_contact_max_ratio: 0.35  # 仅短边接触：最长区域接触边 / 最长边上限
+      tangent_support_area_ratio_min: 0.80   # 长边相邻主体面面积 / 候选面面积下限
+      tangent_relief_fold_min_deg: 10.0      # 周边非相切折角达到此值视为退让结构证据
+      interior_edge_margin_ratio: 0.04     # 内部面到模型 XY 外框最小距离 / 短边
+      connector_min_chamfer_neighbors: 2   # 紧凑连接面至少邻接的已有倒角面数
+      connector_max_size_factor: 2.50      # 紧凑连接面最大尺寸 / 薄壁宽度
+      connector_max_aspect: 4.0            # 紧凑连接面最长边 / 最短边上限
+    vent_linkage:              # 第四阶段：排气关联二级避空槽（二级排气槽）
+      enabled: true
+      floor_group_max_faces: 8           # 同一槽底拆分面合并的最大面数
+      floor_group_fold_deg: 6.0          # 槽底拆分面共边折角上限
+      floor_group_normal_dot: 0.985      # 槽底拆分面法向点积下限
+      floor_min_aspect: 1.6              # 槽底长向/横向主跨度比下限
+      floor_max_aspect: 10.0             # 槽底长向/横向主跨度比上限（排除细窄立壁）
+      contact_angle_deg: [45.0, 135.0]   # 槽底与邻接面/已识别区域的共边二面角范围（允许近90°）
+      side_direction_ratio: 0.80         # 侧边沿延伸方向分量 / 共边长下限
+      side_min_edge_ratio: 0.15          # 单段侧边长度 / 槽底长向跨度下限
+      sidewall_width_ratio_max: 0.25     # 侧壁估计带宽 / 槽底横向跨度上限
+      wall_width_ratio_max: 0.35         # 端壁/开口拆分壁估计带宽 / 槽底横向跨度上限
+      wall_height_depth_ratio: [0.60, 1.40] # 槽壁沿高度方向落差 / 槽深范围
+      support_normal_dot: 0.90           # 相邻平行面法向与槽底法向点积下限
+      support_area_ratio_min: 1.20       # 侧壁外侧支承面面积 / 槽底面积下限
+      shallow_area_ratio_max: 0.60       # 端壁外侧浅台面积 / 槽底面积上限
+      short_floor_fill_min: 0.5          # 短槽底面积 / 开口宽度²
+      shallow_edge_share_min: 0.20       # 端壁与浅台共边长度 / 槽底横向跨度下限
+      shallow_depth_ratio_max: 0.25      # 一级排气浅台下沉 / 二级槽深上限
+      shallow_width_ratio: [0.25, 1.80]  # 浅台横向宽度 / 槽底横向跨度范围
+      sidewall_coverage_min: 0.45        # 每侧侧壁沿延伸方向覆盖 / 槽底长度下限
+      section_count: 5                   # 沿延伸方向横截面采样数
+      section_margin_ratio: 0.18         # 截面两端避让比例
+      section_valid_ratio_min: 0.60      # 有效截面数 / 采样数下限
+      section_width_cv_max: 0.25         # 截面宽度变异系数上限（允许变宽/变窄）
+      section_depth_cv_max: 0.20         # 截面深度变异系数上限
+      side_height_balance_max: 0.30      # 同截面左右侧壁高度差 / 平均高度上限
+      depth_width_ratio_range: [0.01, 0.30] # 槽深/槽宽无量纲范围
+      length_width_ratio_range: [1.60, 12.0] # 槽长/槽宽无量纲范围
+      open_contact_min_width_ratio: 0.12 # 自动阶段与已识别避空接触长度 / 槽宽下限
+      chamfer_width_depth_factor: 2.0    # 关联倒角允许宽度 / 槽深倍数
+      similarity_ratio: 1.6              # 同类槽相似度兜底倍率
+      similarity:
+        width_ratio: 1.6                 # 槽宽相对倍率上限
+        depth_width_ratio: 1.6           # 相对深度倍率上限
+        length_width_ratio: 1.8          # 长宽比倍率上限
+        shape_abs_tol: 0.20              # 截面/壁高形状系数绝对差上限
   配合位:
     coplanar_tol: 0.01         # 同平面/同轴偏移容差
     parallel_offset_max: 0.05  # 平行偏移面上限
@@ -345,7 +549,7 @@ features:
 
 # 一面多标签时的主标签优先级（靠前优先）
 # 待实现的 7 类已插入流道之后、分型面之前（v0.2）。
-label_priority: [胶位面, 孔, 刻字, 流道, 虎口, 行位槽, 镶件位, 坑位, 水口, 碰穿面, 枕位面, 平面排气口, 曲面排气口, 避空面, 配合位, 分型面]
+label_priority: [胶位面, 孔, 刻字, 流道, 虎口, 行位槽, 镶件位, 坑位, 水口, 碰穿面, 枕位面, 排气口, 平面排气口, 曲面排气口, 避空面, 配合位, 分型面]
 
 # 层名 = 特征名。颜色取自用户提供的图例；图例中没有的特征留空，由 PowerCAM 侧填写。
 # 注：另一批十副模具中胶位面颜色为 255/128/255，与图例不同，请确认后修改。
@@ -363,9 +567,10 @@ layer_colors:
   水口: [255, 242, 131]       # 与浅滩面同色；圆形水口图例为 0/255/255，导出按层色
   碰穿面: [204, 51, 51]
   枕位面: [0, 255, 0]
+  排气口: [255, 128, 0]
   平面排气口: [255, 0, 255]
   曲面排气口: [255, 0, 255]
-  避空面: [204, 204, 204]     # 与垂直面同色
+  避空面: [51, 51, 102]
   配合位: null                # 图例无
   孔: null
   坑位: null

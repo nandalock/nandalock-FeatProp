@@ -186,6 +186,13 @@ def test_through_slot(models, params):
     assert attrs["depth"] == pytest.approx(10.0, abs=0.05)
     assert attrs["section_consistent"] is True
     assert attrs["sliding_space_ok"] is True
+    assert attrs["reliable_chamfer_faces"] == []
+    assert attrs["pending_chamfer_faces"] == []
+    assert attrs["chamfer_candidate_details"] == {}
+    snapshot = attrs["slide_frame"]
+    assert snapshot["mode"] == frame.mode
+    assert snapshot["d_min"] == pytest.approx(frame.d_min, abs=1e-4)
+    assert snapshot["floor_faces"] == frame.floor_faces
 
 
 def test_stepped_slot_all_seed_kinds(models, params):

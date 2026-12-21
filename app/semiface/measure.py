@@ -67,13 +67,18 @@ def measure(m, ftype, result, faces, params) -> dict:
     elif ftype == "流道":
         a.update(_runner(m, result, faces, params))
     elif ftype == "刻字":
-        a.update(_text(m, faces))
+        a.update(_text(result, faces))
     elif ftype == "水口":
         a.update(_gate(m, result, faces, params))
     elif ftype == "碰穿面":
         a.update(_penetration(m, result, faces))
     elif ftype == "枕位面":
         a.update(_pillow(m, result, faces))
+    elif ftype == "排气口":
+        vent = result.ctx["vent"]
+        a.update(depth=vent["depth"], width=vent["width"], source_clearance=vent["source_clearance"],
+                 source_feature=vent.get("source_feature"), floor_present=vent["seed_face"] in faces,
+                 wall_faces=sorted(set(faces).intersection(vent["vent_faces"]) - {vent["seed_face"]}))
     elif ftype in ("平面排气口", "曲面排气口"):
         a.update(_vent(m, result, faces, params))
     elif ftype == "避空面":
@@ -251,6 +256,13 @@ def _tiger(m, faces, params, ctx):
 
 
 def _runner(m, result, faces, params):
+    channel = result.ctx.get("fragment_channel")
+    if channel:
+        attached = sorted(runner_attachments(result))
+        return {"section": "分片 U 形槽", "width": _r(channel.width), "depth": _r(channel.depth),
+                "verified_sections": channel.sections, "runner_faces": sorted(channel.faces.intersection(faces)),
+                "bridged_holes": [], "attached_faces": attached, "attached_face_count": len(attached),
+                "attached_area": _r(sum(m.faces[i].area for i in attached)), "seed_only": False}
     recovered = result.ctx.get("open_shell_groove")
     attached = sorted(runner_attachments(result))
     attachment_attrs = {"attached_faces": attached, "attached_face_count": len(attached),
@@ -299,13 +311,11 @@ def _runner(m, result, faces, params):
             "seed_only": bool(result.ctx.get("seed_only")) and len(faces) <= 1}
 
 
-def _text(m, faces):
-    verts = [m.faces[f] for f in faces if abs(m.faces[f].nz) < 0.05]
-    hors = [m.faces[f] for f in faces if m.faces[f].nz > 0.99]
-    depth = max(v.zmax for v in verts) - min(v.zmin for v in verts) if verts else None
-    floor_z = min(h.zmax for h in hors) if hors else None
-    top_z = max(v.zmax for v in verts) if verts else None
-    return {"depth": _r(depth), "engraved": bool(hors and verts and floor_z < top_z - 1e-6), "stroke_floor_faces": len(hors)}
+def _text(result, faces):
+    floors = result.ctx.get("floor_depths", {})
+    depths = [floors[i] for i in faces if i in floors]
+    return {"depth": _r(max(depths, default=None)), "engraved": bool(depths),
+            "stroke_floor_faces": len(depths)}
 
 
 def _boundary(m, faces):
@@ -387,6 +397,22 @@ def _vent(m, result, faces, params):
 
 def _clearance(m, result, faces, params):
     ctx = result.ctx or {}
+    if "roles" in ctx:
+        roles = ctx["roles"]
+        attrs = {key + "_faces": sorted(f for f in faces if roles.get(f, "manual") == key)
+                 for key in ("body", "wall", "chamfer", "manual")}
+        attrs.update({k: ctx[k] for k in (
+            "groups", "reference_faces", "slide_neighbors", "slide_seed_faces",
+            "slide_instances", "slide_face_basis", "pending_chamfer_faces",
+            "transition_faces", "connector_faces", "reliable_seed_faces",
+            "manual_seed_faces", "removed_seed_faces", "include_local_relief",
+            "vent_seed_faces", "vent_auto_seed_faces", "vent_evidence",
+            "primary_vent_candidates", "vent_diagnostics",
+            "vent_stop_faces", "stop_reasons",
+            "tangent_transition_rejections") if k in ctx})
+        if "local_relief_faces" in ctx:
+            attrs["local_relief_faces"] = sorted(set(faces).intersection(ctx["local_relief_faces"]))
+        return attrs
     n = ctx.get("normal")
     p = ctx.get("point")
     offs = [float(np.dot(m.faces[f].centroid - p, n)) for f in faces] if n is not None else []
@@ -434,7 +460,14 @@ def quality_gate(m, ftype, attrs) -> list[str]:
     elif ftype in POCKET_TYPES:
         if not attrs.get("floor_faces"):
             errs.append("缺底面")
-        if (attrs.get("wall_direction_count", attrs.get("wall_count", 0))
+        if ftype == "镶件位" and attrs.get("open_directions"):
+            if not attrs.get("seat_supported"):
+                errs.append("开放安装位缺少有效安装壁或外侧开口证据")
+            elif attrs.get("slide_conflict"):
+                errs.append("存在连续导向截面，可能属于行位槽，请复核")
+            elif attrs.get("confidence") != "high":
+                errs.append("开放安装位的固定证据或竞争分差不足，请复核")
+        elif (attrs.get("wall_direction_count", attrs.get("wall_count", 0))
                 < attrs.get("min_wall_directions", 3) and not attrs.get("closed_wall")):
             required = attrs.get("min_wall_directions", 3)
             count = attrs.get("wall_direction_count", attrs.get("wall_count", 0))
@@ -470,6 +503,9 @@ def quality_gate(m, ftype, attrs) -> list[str]:
             errs.append("枕位面未邻接胶位面")
         if not attrs.get("adjacent_to_main_parting"):
             errs.append("枕位面未邻接主分型面")
+    elif ftype == "排气口":
+        if not attrs.get("floor_present"):
+            errs.append("排气口缺少一级浅台")
     elif ftype in ("平面排气口", "曲面排气口"):
         if not attrs.get("connects_glue"):
             errs.append("排气口未连接胶位面")

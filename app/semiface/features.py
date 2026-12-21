@@ -18,6 +18,7 @@ import numpy as np
 from OCP.TopAbs import TopAbs_REVERSED
 
 from .geometry import Model
+from .engraving import text_clusters
 from .grow import grow
 from .patches import CONTINUOUS, COPLANAR, WALL_RING
 from .runner_groove import (grow_low_runner_faces, low_runner_limits, lower_runner_seeds,
@@ -27,13 +28,13 @@ from .slide_groove import slide_context, step_allowed
 POCKET_TYPES = ("坑位", "镶件位")
 SLIDE_TYPE = "行位槽"
 
-# v0.2 规则书 ②：20 个层名 + 辅助特征“孔”
+# 兼容层保留平面和曲面排气口，避空联动单独使用排气口。孔作为辅助特征。
 SLOPE_LAYERS = ("平坦面", "浅滩面", "陡峭面", "垂直面", "倒角")
 FEATURE_TYPES = ("孔", "刻字", "坑位", "行位槽", "镶件位", "虎口", "流道", "水口",
-                 "胶位面", "碰穿面", "枕位面", "平面排气口", "曲面排气口", "避空面", "配合位", "分型面")
+                 "胶位面", "碰穿面", "枕位面", "排气口", "平面排气口", "曲面排气口", "避空面", "配合位", "分型面")
 LAYER_NAMES = SLOPE_LAYERS + tuple(x for x in FEATURE_TYPES if x != "孔")
 ANNOTATION_ORDER = ("孔", "刻字", "坑位", "行位槽", "镶件位", "虎口", "流道", "胶位面",
-                    "水口", "碰穿面", "枕位面", "平面排气口", "曲面排气口", "避空面", "配合位", "分型面")
+                    "水口", "碰穿面", "枕位面", "排气口", "平面排气口", "曲面排气口", "避空面", "配合位", "分型面")
 
 
 # ------------------------------------------------------------------ 公共判据
@@ -264,6 +265,22 @@ class TigerRule(Rule):
         return (f.slope_class == "平坦面"
                 and m.area_of(f.id) < self.P["large_flat_area_ratio"] * m.total_area)
 
+    def _top_bridge(self, m, top, f):
+        """较宽的过渡须由台顶和侧壁从两边支撑，不能沿任意斜面走。"""
+        from .chamfer import measure_chamfer_face
+        if (f.slope_class == "平坦面" or abs(f.nz) >= 0.98
+                or f.zmax > m.faces[top].zmax + self.params["geometry"]["shell_distance_tol"]):
+            return False
+        walls = {n for n in m.neighbors(f.id) if n != top and self.wall_ok(m.faces[n])
+                 and not m.faces[n].outer_wall and n not in m.hole_support_faces}
+        if not walls:
+            return False
+        metric = measure_chamfer_face(m, self.params, f.id)
+        if not metric or not metric["convex"]:
+            return False
+        a, b = set(metric["support_a"]), set(metric["support_b"])
+        return bool((top in a and b & walls) or (top in b and a & walls))
+
     def _bottom_transition_kind(self, m, f) -> str | None:
         """Classify a concave-bottom chamfer/fillet loosely enough for real B-splines."""
         if f.outer_wall:
@@ -369,6 +386,8 @@ class TigerRule(Rule):
     def step(self, m, frm, to, e, ctx, frm_mode):
         t = m.faces[to]
         tol = max(1e-3, float(self.params["geometry"].get("sew_tolerance", 0.0)))
+        if frm in ctx.get("side_ends", ()):
+            return "reject", "SIDE_END_STOP"
         if t.outer_wall:
             return "reject", "OUTER"
         # 种子本身可以是孔支撑面；孔壁/孔底保持独立，不随虎口扩散吞并。
@@ -404,8 +423,19 @@ class TigerRule(Rule):
             return "reject", "OUTER"
         if not ctx["female"] and is_transition(m, t, self.params):
             if from_top_ring:
+                ctx.setdefault("top_transitions", set()).add(to)
                 return "pass", "TOP_TRANSITION"
+            # 窄侧棱末端的小相切片跟随高亮，到此停止，避免进入模框倒角带。
+            if (e.etype == "tangent" and self.wall_ok(m.faces[frm])
+                    and to not in ctx.get("top_transitions", ())
+                    and t.zmax <= ctx["top_z"] + tol
+                    and narrow_edge(m, m.faces[frm], self.params)
+                    and any(m.edge(to, n).etype == "convex" for n in m.neighbors(to))):
+                ctx.setdefault("side_ends", set()).add(to)
+                return "pass", "SIDE_END_TRANSITION"
             return "reject", "TRANSITION_STOP"
+        if not ctx["female"] and frm in ctx["tops"] and self._top_bridge(m, frm, t):
+            return "pass", "TOP_TRANSITION"
         if e.etype == "tangent" and t.fillet:
             return "in", "FILLET"
         if up(t, self.params) and not t.fillet:
@@ -415,6 +445,11 @@ class TigerRule(Rule):
         return "reject", "WALL_ANGLE_OUT"       # 角度不合格的面是硬停止
 
 
+def narrow_edge(m: Model, f, params) -> bool:
+    longest = max((m.edge(f.id, n).length for n in m.neighbors(f.id)), default=0.0)
+    return longest > 0 and f.area / longest <= params["slope"]["chamfer_max_width"]
+
+
 def is_transition(m: Model, f, params) -> bool:
     """顶部倒角/圆角这类窄条过渡面：朝上但不水平，宽度（面积/最长边）不超过 chamfer_max_width。不限曲面类型。"""
     nz = abs(float(geometric_normal(m, f)[2]))
@@ -422,8 +457,7 @@ def is_transition(m: Model, f, params) -> bool:
         return False
     if wall_angle_to_horizontal(f) >= params["features"]["虎口"]["side_wall_angle_to_horizontal"][0]:
         return False                                   # 够陡的面是侧壁，不是过渡面
-    longest = max((m.edge(f.id, n).length for n in m.neighbors(f.id)), default=0.0)
-    return longest > 0 and f.area / longest <= params["slope"]["chamfer_max_width"]
+    return narrow_edge(m, f, params)
 
 
 # ------------------------------------------------------------------ 流道
@@ -432,6 +466,11 @@ class RunnerRule(Rule):
 
     def normalize(self, m, seed, session):
         f = m.faces[seed]
+        from .runner_fragments import channels, edge_patches
+        for channel in channels(m, self.params, session.labels):
+            if seed in channel.faces:
+                patches = edge_patches(m, channel, session.labels, self.params)
+                return [seed], {"fragment_channel": channel, "runner_attachments": patches}
         if runner_body(f, self.params):
             return [seed], {"radius": f.radius}
         if not self._boundary(f):
@@ -457,6 +496,8 @@ class RunnerRule(Rule):
         raise ValueError("种子面不是流道面（请点主流道槽面或与槽相连的过渡面）")
 
     def collect_low_faces(self, m, result, session):
+        if "fragment_channel" in result.ctx:
+            return
         recovered = result.ctx.get("open_shell_groove")
         if result.ctx.get("seed_only") and (recovered is None or result.ctx.get("relaxed_seed")):
             return
@@ -745,6 +786,10 @@ class RunnerRule(Rule):
         return False
 
     def route(self, m, frm, to, edge, ctx, origin, labels):
+        if "fragment_channel" in ctx:
+            if to not in labels and to in ctx["fragment_channel"].faces and edge.etype == "tangent":
+                return "in", "RUNNER_SECTION_CHAIN"
+            return "reject", "CHANNEL_BOUNDARY"
         recovered = ctx.get("open_shell_groove")
         if recovered is not None:
             if (frm, to) in recovered.get("transition_links", ()):
@@ -1451,6 +1496,24 @@ class PillowRule(Rule):
         return "in", "PILLOW"
 
 
+class LinkedVentRule(Rule):
+    """复用已量测的一级浅台，仅从浅台进入相邻浅壁。"""
+    name = "排气口"
+
+    def normalize(self, m, seed, session):
+        item = getattr(session, "active_followup", None) or {}
+        if item.get("feature_type") != self.name or item.get("seed_face") != seed:
+            raise ValueError("请先扩散避空面，从后续候选选择排气口")
+        if any(i in session.labels for i in item["vent_faces"]):
+            raise ValueError("排气口已有标注，请重新检查候选")
+        return [seed], {"vent": item}
+
+    def step(self, m, frm, to, e, ctx, frm_mode):
+        if to in ctx["vent"]["vent_faces"]:
+            return "in", "PRIMARY_VENT_WALL"
+        return "stop", "VENT_BOUNDARY"
+
+
 class VentRule(Rule):
     """平面/曲面排气口。参数共用 features.排气口；curved 由子类区分。"""
     param_key = "排气口"
@@ -1526,17 +1589,35 @@ class CurvedVentRule(VentRule):
 
 
 class ClearanceRule(Rule):
-    """避空面：与种子法向接近、相对接触面下沉的相连面。"""
+    """通过已验证的退让结构扩散。配置固定偏移量时兼容原来的平行面模式。"""
     name = "避空面"
 
     def normalize(self, m, seed, session):
-        if self.P.get("offset_range") is None:
-            raise ValueError("避空面下沉量范围未配置：请先填写 features.避空面.offset_range")
+        from .clearance import ClearanceIndex
+        if hasattr(session, "clearance_index"):
+            index = session.clearance_index()
+            auto = list(getattr(index, "auto_seed_faces", ()) or ())
+        else:
+            auto = session.clearance_slide_seed_faces() if hasattr(session, "clearance_slide_seed_faces") else ()
+            index = ClearanceIndex(m, self.params, session.clearance_labels(), slide_seeds=auto)
+        try:
+            return index.plan([seed, *auto])
+        except ValueError:
+            if self.P.get("offset_range") is None or seed in session.labels:
+                raise
         f = m.faces[seed]
         return list(planar_start(m, seed, session)), {
             "normal": f.normal.copy(), "point": f.centroid.copy(), "session": session}
 
     def step(self, m, frm, to, e, ctx, frm_mode):
+        if "roles" in ctx:
+            role = ctx["roles"].get(to)
+            if role:
+                return ("in", "CLEARANCE_" + role.upper())
+            stop = (ctx.get("stop_reasons") or {}).get(to)
+            if stop is None:
+                stop = (ctx.get("stop_reasons") or {}).get(str(to))
+            return ("stop", stop or "CLEARANCE_BOUNDARY")
         t = m.faces[to]
         if t.outer_wall or t.facing_down:
             return "reject", "OUTER"
@@ -1596,77 +1677,33 @@ class MatingRule(Rule):
 
 
 # ------------------------------------------------------------------ 刻字
-def text_clusters(m: Model, params) -> list[list[int]]:
-    tp = params["features"]["刻字"]
-    lo, hi = tp["depth_range"]
-
-    def small(f):
-        patch = m.shells_for(f.id, COPLANAR) or m.shells_for(f.id, CONTINUOUS)
-        shape = patch[0] if patch else f
-        dim = float(np.max(np.subtract(shape.bbox_max, shape.bbox_min)))
-        if f.outer_wall or shape.area > tp["face_max_area"] or dim > tp["face_max_dim"]:
-            return False
-        if abs(f.nz) < 0.05:
-            return f.zmax - f.zmin <= hi + 1e-6
-        return f.nz > 0.99
-
-    sm = {fid for fid, f in m.faces.items() if small(f)}
-    comps, seen = [], set()
-    for fid in sorted(sm):
-        if fid in seen:
-            continue
-        comp, st = [], [fid]
-        seen.add(fid)
-        while st:
-            x = st.pop()
-            comp.append(x)
-            for nb in m.neighbors(x):
-                if nb in sm and nb not in seen:
-                    seen.add(nb)
-                    st.append(nb)
-        verts = [m.faces[x] for x in comp if abs(m.faces[x].nz) < 0.05]
-        hors = [m.faces[x] for x in comp if m.faces[x].nz > 0.99]
-        if not verts or not hors:
-            continue
-        depth = max(v.zmax for v in verts) - min(v.zmin for v in verts)
-        if lo <= depth <= hi:
-            comps.append(sorted(comp))
-
-    # 字符簇按 XY 间距合并为同一刻字特征
-    def box(c):
-        pts = np.array([[m.faces[x].bbox_min, m.faces[x].bbox_max] for x in c]).reshape(-1, 3)
-        return pts.min(0), pts.max(0)
-
-    groups = [list(c) for c in comps]
-    merged = True
-    while merged:
-        merged = False
-        for i in range(len(groups)):
-            for j in range(i + 1, len(groups)):
-                (a0, a1), (b0, b1) = box(groups[i]), box(groups[j])
-                gap = np.maximum(0, np.maximum(a0[:2] - b1[:2], b0[:2] - a1[:2]))
-                if float(np.linalg.norm(gap)) <= tp["merge_gap"] and abs(a1[2] - b1[2]) <= 0.5:
-                    groups[i] = sorted(groups[i] + groups[j])
-                    del groups[j]
-                    merged = True
-                    break
-            if merged:
-                break
-    return groups
-
-
 class TextRule(Rule):
     name = "刻字"
 
     def normalize(self, m, seed, session):
-        for g in session.text_groups:
-            if seed in g:
-                return list(g), {"group": set(g)}
-        raise ValueError("种子面不在任何刻字小面簇内（检查深度范围与小面尺寸参数）")
+        # 单击只用于验证种子。复用加载时的全部笔画组，不要求不同组等深或相邻。
+        selected = next((g for g in session.text_groups if seed in g), None)
+        if selected is None:
+            raise ValueError("请点平底凹字的字底或侧壁，字内未切削的平台不属于刻字")
+        # 点击组的冲突仍由 start_group 提示。其他组已有标注时整组跳过。
+        groups = [g for g in session.text_groups
+                  if g is selected or not any(i in session.labels for i in g)]
+        start, ctx = self.start_group(sorted(i for g in groups for i in g), session)
+        ctx["skipped_text_groups"] = len(session.text_groups) - len(groups)
+        return start, ctx
+
+    @staticmethod
+    def start_group(group, session):
+        blocked = next((i for i in group if i in session.labels), None)
+        if blocked is not None:
+            raise ValueError(f"刻字组内已有面标注为「{session.labels[blocked]}」")
+        # 各笔画互不共边，从组内所有字底同时向侧壁生长。
+        floors = {i: session.text_floor_depths[i] for i in group if i in session.text_floor_depths}
+        return list(floors) or list(group), {"group": set(group), "floor_depths": floors}
 
     def step(self, m, frm, to, e, ctx, frm_mode):
         if to in ctx["group"]:
-            return "in", "TEXT_CLUSTER"
+            return "in", "TEXT_WALL"
         return "reject", "STOP"
 
 
@@ -1783,6 +1820,12 @@ class InsertPocketRule(Rule):
         search = SeatSearch(m, self.params, session.labels)
         if search.flat(seed):
             return [seed], search.build(seed)
+        try:
+            local = search.for_seed(seed)
+        except ValueError:
+            local = None
+        if local is not None:
+            return [seed], local.build(seed)
         # 兼容直接点击围壁。只回到能实际长至该壁的底面，优先深层。
         nearby = set(m.neighbors(seed))
         for n in list(nearby):
@@ -1796,7 +1839,7 @@ class InsertPocketRule(Rule):
                     continue
                 if seed in ctx["insert_plan"]:
                     return [seed], ctx
-        raise ValueError("请点击镶件位平坦底面")
+        raise ValueError("请点击镶件位的水平或倾斜安装底面")
 
     def step(self, m, frm, to, e, ctx, frm_mode):
         if to in ctx["fixing"]:
@@ -1811,7 +1854,7 @@ RULES = {
     "虎口": TigerRule, "流道": RunnerRule, "水口": GateRule,
     "胶位面": GlueRule,
     "碰穿面": PenetrationRule, "枕位面": PillowRule,
-    "平面排气口": VentRule, "曲面排气口": CurvedVentRule,
+    "排气口": LinkedVentRule, "平面排气口": VentRule, "曲面排气口": CurvedVentRule,
     "避空面": ClearanceRule, "配合位": MatingRule,
     "分型面": PartingRule,
 }

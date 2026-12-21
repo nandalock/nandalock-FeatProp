@@ -7,15 +7,40 @@ import numpy as np
 
 from .features import runner_body
 from .geometry import Model
-from .runner_groove import seed_section
+from .runner_groove import seed_section, _cylinder_section
+from .runner_fragments import channels
+
+
+def _spline_starts(m, params, labels):
+    """按两侧槽唇和包角严查样条圆槽。宽松的手选规则不用于自动起种。"""
+    rp = params["features"]["流道"]
+    if not getattr(m,"topo_faces",None):
+        return
+    pull = np.asarray(params["pull_direction"], float)
+    pull = pull / np.linalg.norm(pull)
+    for f in sorted(m.faces.values(), key=lambda f: (-f.area, f.id)):
+        if (f.stype != "bspline" or f.outer_wall or f.id in labels or not len(f.sample_normals)
+                or f.id not in m.topo_faces or not len(f.tris)
+                or np.max(np.ptp(f.sample_normals[:, :2], axis=0)) < rp.get("auto_spline_normal_span", .9)
+                or not any(m.edge(f.id, n).etype == "tangent" for n in m.neighbors(f.id))):
+            continue
+        section = _cylinder_section(m, f.id, pull, params)
+        if section:
+            yield f.id, section
 
 
 def find_runner_start(m: Model, params: dict, labels=None) -> int:
     """Locate one runner body face for the automatic seed-search button."""
     labels = labels or {}
+    groups = channels(m, params, labels)
+    if groups:
+        return groups[0].seed
     candidates = [f for f in m.faces.values()
-                  if f.id not in labels and runner_body(f, params)]
+                  if f.id not in labels and f.stype == "cylinder" and runner_body(f, params)]
     if not candidates:
+        first = next(_spline_starts(m, params, labels), None)
+        if first:
+            return first[0]
         raise ValueError("没有找到可用流道起始面，请手动点击一个流道面")
     return int(max(candidates, key=lambda f: (f.area, -f.id)).id)
 
@@ -49,6 +74,19 @@ def find_runner_seeds(m: Model, seed_face: int, params: dict, labels=None,
     if seed_face not in m.faces:
         raise ValueError(f"面号不存在：{seed_face}")
     seed = m.faces[seed_face]
+    groups = channels(m, params, labels)
+    ref = next((c for c in groups if seed_face in c.faces), None)
+    if ref:
+        def describe(c):
+            return dict(face=c.seed, type="分片 U 形槽", width=round(c.width, 3),
+                        height=round(c.depth, 3), axis_dir=list(c.axis), section_count=c.sections,
+                        name=m.faces[c.seed].name, member_count=len(c.faces))
+        rp = params["features"]["流道"]
+        found = [describe(c) for c in groups if c is not ref and
+                 _close(c.width, ref.width, rp["seed_search_bbox_ratio"], rp["seed_search_bbox_tolerance"])
+                 and _close(c.depth, ref.depth, rp["seed_search_bbox_ratio"], rp["seed_search_bbox_tolerance"])]
+        return dict(seed_face=seed_face, reference=dict(describe(ref), face=seed_face),
+                    candidates=found, count=len(found))
     seed_width, seed_height = _bbox_spans(seed)
     seed_params = _params(m, seed, params)
     if seed_params is None:
@@ -65,18 +103,23 @@ def find_runner_seeds(m: Model, seed_face: int, params: dict, labels=None,
     wrap_tol = float(rp.get("seed_search_wrap_tolerance_deg", 15.0))
 
     candidates = []
+    strict = dict(_spline_starts(m, params, {} if include_labeled else labels)) if seed.stype == "bspline" else {}
     for fid, face in m.faces.items():
         if fid == seed_face:
             continue
         if not include_labeled and labels.get(fid) is not None:
             continue
         width, height = _bbox_spans(face)
-        if not (_close(width, seed_width, bbox_ratio, bbox_abs)
+        if fid not in strict and not (_close(width, seed_width, bbox_ratio, bbox_abs)
                 and _close(height, seed_height, bbox_ratio, bbox_abs)):
             continue
         if face.stype not in ("cylinder", "bspline"):
             continue
-        fitted = _params(m, face, params)
+        if fid in strict:
+            arc = strict[fid]
+            fitted = arc.radius, math.degrees(arc.wrap), arc.axis
+        else:
+            fitted = _params(m, face, params)
         if fitted is None:
             continue
         radius, wrap, axis = fitted

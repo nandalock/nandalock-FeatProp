@@ -53,10 +53,12 @@ def assert_seed_invariant(s, ftype, region):
 
 
 # ---------------------------------------------------------------- 预处理
-def test_step_face_names_match_occ_order(s):
-    """STEP 壳体名称按面顺序贴到 OCC 面上，且每个面都有名字。"""
+def test_step_face_names_match_transferred_entities(s):
+    """试件的每个 OCC 面都应能通过原 STEP 实体反查。"""
     info = s.m.name_info
-    assert info.get("mode") == "order"
+    assert info.get("mode") == "transfer"
+    assert info["transferred"] == len(s.m.faces) and not info["ambiguous"]
+    assert all(s.m.face_for_step(f.step_face_id) == i for i,f in s.m.faces.items())
     assert info.get("records") == len(s.m.faces)
     assert info.get("named") == len(s.m.faces)
     assert all(f.name for f in s.m.faces.values())

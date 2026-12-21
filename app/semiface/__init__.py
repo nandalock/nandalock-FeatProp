@@ -12,10 +12,30 @@ def load_params(path: str | None = None) -> dict:
     if path:
         features = params.get("features", {})
         defaults = load_params()["features"]
+        features["刻字"] = {**defaults["刻字"], **(features.get("刻字") or {})}
+        runner = features.setdefault("流道", {})
+        runner["fragment_channel"] = {**defaults["流道"]["fragment_channel"],
+                                      **(runner.get("fragment_channel") or {})}
+        params.setdefault("layer_colors", {}).setdefault("排气口", [255, 128, 0])
+        priority = params.setdefault("label_priority", [])
+        if "排气口" not in priority:
+            priority.insert(priority.index("避空面") if "避空面" in priority else len(priority), "排气口")
         # 外部旧参数文件可能没有局部试扩散和独立配对的参数。
         features["镶件位"] = {**defaults["镶件位"], **(features.get("镶件位") or {})}
-        for name in ("weights", "tiger_weights"):
+        for name in ("weights", "tiger_weights", "open_seat"):
             features["镶件位"][name] = {**defaults["镶件位"][name], **features["镶件位"][name]}
+        opening = features["镶件位"]["open_seat"]
+        for key in ("slide_weights", "side_weights", "corner_weights"):
+            opening[key] = {**defaults["镶件位"]["open_seat"][key], **opening[key]}
+        clearance = features.setdefault("避空面", {})
+        for key, value in defaults["避空面"].items():
+            if isinstance(value, dict):
+                clearance[key] = {**value, **(clearance.get(key) or {})}
+            else:
+                clearance.setdefault(key, value)
+        defaults_chamfer = load_params().get("chamfer", {})
+        if defaults_chamfer:
+            params["chamfer"] = {**defaults_chamfer, **(params.get("chamfer") or {})}
         if "虎口" in features:
             tiger = features["虎口"]
             for key in ("lock_edge_dist", "lock_h_min", "lock_draft_min", "lock_draft_max"):

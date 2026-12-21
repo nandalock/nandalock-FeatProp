@@ -12,7 +12,8 @@ def test_powercam_flow(tmp_path):
     c = TestClient(app)
     r = c.post("/models/load", json={"path": STEP, "operator": "测试"}).json()
     mid = r["model_id"]
-    assert r["name_mapping"]["mode"] == "order"
+    assert r["name_mapping"]["mode"] == "transfer"
+    assert r["name_mapping"]["transferred"] == r["face_count"]
     assert r["name_mapping"]["named"] == r["face_count"]
     faces = c.get(f"/models/{mid}/faces").json()
     assert all(f.get("name") for f in faces)

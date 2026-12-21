@@ -15,7 +15,7 @@ STEP = HERE / "test_part.step"
 EXPECTED_LAYERS = {
     "平坦面", "浅滩面", "陡峭面", "垂直面", "倒角",
     "刻字", "坑位", "行位槽", "镶件位", "虎口", "流道", "水口",
-    "胶位面", "碰穿面", "枕位面", "平面排气口", "曲面排气口", "避空面", "配合位", "分型面",
+    "胶位面", "碰穿面", "枕位面", "排气口", "平面排气口", "曲面排气口", "避空面", "配合位", "分型面",
 }
 
 
@@ -25,7 +25,7 @@ def params():
 
 
 def test_layer_names_and_rule_registry(params):
-    assert len(LAYER_NAMES) == 20
+    assert len(LAYER_NAMES) == 21  # 避空联动的排气口与两个兼容层分别注册
     assert set(LAYER_NAMES) == EXPECTED_LAYERS
     assert set(EXPECTED_LAYERS) - (set(FEATURE_TYPES) - {"孔"}) == {
         "平坦面", "浅滩面", "陡峭面", "垂直面", "倒角"}
@@ -102,8 +102,10 @@ def test_runner_passes_labeled_hole(params):
 def test_export_has_chamfer_layer(params):
     s = Session.open(str(STEP), params)
     exp = s.export()
+    # 旧版“浅滩面+宽度”只保留为候选，导出时不得自动塞进倒角层。
     assert "倒角" in exp["layers"]
-    assert exp["layers"]["倒角"]["faces"]
+    assert exp["layers"]["倒角"]["faces"] == []
+    assert exp["slope_chamfer_candidates"]
     assert exp["layers"]["倒角"]["color"] is None
 
 
@@ -112,5 +114,5 @@ def test_tbd_params_are_guarded(params):
     top = max((f for f in s.m.faces.values() if f.nz > 0.99), key=lambda f: f.area)
     with pytest.raises(ValueError, match="depth_range"):
         s.grow(top.id, "平面排气口")
-    with pytest.raises(ValueError, match="offset_range"):
+    with pytest.raises(ValueError, match="未找到避空结构"):
         s.grow(top.id, "避空面")

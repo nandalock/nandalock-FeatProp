@@ -141,6 +141,11 @@ def lower_runner_seeds(model, sources, params):
 
 def _face_top_z(model, fid):
     """Highest Z of a face, using the exact STEP bounds when available."""
+    cache = getattr(model, "_runner_top_z", None)
+    if cache is None:
+        cache = model._runner_top_z = {}
+    if fid in cache:
+        return cache[fid]
     top = float(model.faces[fid].zmax)
     face = model.topo_faces.get(fid)
     if face is not None:
@@ -148,6 +153,7 @@ def _face_top_z(model, fid):
         BRepBndLib.AddOptimal_s(face, bounds, False, False)
         if not bounds.IsVoid():
             top = float(bounds.CornerMax().Z())
+    cache[fid] = top
     return top
 
 

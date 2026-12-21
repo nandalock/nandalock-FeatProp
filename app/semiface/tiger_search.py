@@ -481,15 +481,12 @@ def _candidate_record(feature: dict, score: float, details: dict,
     }
 
 
-def find_tiger_seeds(m: Model, seed_face: int | None, params: dict,
+def find_tiger_seeds(m: Model, seed_face: int, params: dict,
                      labels=None, text_groups=None) -> dict:
     """Score flat faces against the reference tiger; add symmetry candidates."""
     labels = labels or {}
     text_faces = {f for group in (text_groups or ()) for f in group}
     view = _LabelView(labels)
-    cache = {}
-    if seed_face is None:
-        seed_face = _auto_start(m, params, view, text_faces, cache)
     if seed_face not in m.faces:
         raise ValueError(f"面号不存在：{seed_face}")
     seed = m.faces[seed_face]
@@ -499,7 +496,7 @@ def find_tiger_seeds(m: Model, seed_face: int | None, params: dict,
         raise ValueError("虎口参考面位于模具外壁")
 
     hp = copy.deepcopy(params["features"]["虎口"])
-    ref = cache.get(seed_face) or _feature(m, seed_face, params, view)
+    ref = _feature(m, seed_face, params, view)
     if ref["female"] is None:
         raise ValueError("虎口参考面局部无法判型")
     if ref["wall_count"] < 2:
@@ -519,7 +516,7 @@ def find_tiger_seeds(m: Model, seed_face: int | None, params: dict,
     for face in faces:
         if face == seed_face:
             continue
-        features[face] = cache.get(face) or _feature(m, face, params, view)
+        features[face] = _feature(m, face, params, view)
 
     cfg = hp["seed_scoring"]
     auto = float(cfg["auto_accept_score"])
@@ -655,30 +652,3 @@ def find_tiger_seeds(m: Model, seed_face: int | None, params: dict,
                                    if "symmetry" in item["source"])},
         "symmetry_predictions": predictions,
     }
-
-
-def find_tiger_start(m: Model, params: dict, labels=None, text_groups=None) -> int:
-    text_faces = {f for group in (text_groups or ()) for f in group}
-    return _auto_start(m, params, _LabelView(labels or {}), text_faces, {})
-
-
-def _auto_start(m, params, view, text_faces, cache):
-    faces = _flat_faces(m, params, view.labels, text_faces)
-    hp = params["features"]["虎口"]
-    # 优先检查靠外、有拔模角、侧壁完整的台面，避免从最小的碎面起步。
-    ranked = []
-    for face in faces:
-        feature = cache[face] = _feature(m, face, params, view)
-        if not _validate(feature, params)[0]:
-            continue
-        draft = feature["draft_angle"]
-        preferred = (feature["distance_to_outer"] <= hp["lock_edge_dist"]
-                     and feature["height"] >= hp["lock_h_min"] and draft is not None
-                     and hp["lock_draft_min"] <= draft <= hp["lock_draft_max"])
-        ranked.append((not preferred, feature["wall_count"] < 3, -feature["area"], face, feature))
-    for *_, feature in sorted(ranked)[:int(hp["seed_scoring"]["probe_limit"])]:
-        if competes_with_tiger(m, feature["face"], params, view.labels):
-            continue
-        if not _probe(m, feature, params, view)["errors"]:
-            return int(feature["face"])
-    raise ValueError("没有找到可用的虎口起始面，请手动点击一个平坦台面或凹虎口底面")

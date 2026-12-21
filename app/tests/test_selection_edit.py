@@ -40,6 +40,12 @@ def session(monkeypatch):
     return s
 
 
+def test_tiger_requires_picked_reference(session):
+    response = TestClient(app).post("/models/editing/seeds/auto", json={"feature_type": "虎口"})
+    assert response.status_code == 400
+    assert "点选" in response.json()["detail"]
+
+
 def test_tiger_edit_and_confirm(session):
     client = TestClient(app)
     route = "/models/editing/global/tigers/"

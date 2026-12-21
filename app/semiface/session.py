@@ -5,16 +5,22 @@ import datetime as _dt
 from copy import copy
 import json
 import math
+import time
 
 import numpy as np
 
 from .enclosure import find_enclosed_faces
 from .features import (POCKET_TYPES, auto_slope, gate_candidates, hole_like,
-                       make_rule, recommend, text_clusters)
+                       make_rule, narrow_edge, recommend, text_clusters)
 from .geometry import Model, load_model
 from .grow import GrowthResult, grow
 from .measure import common, measure, quality_gate
 from .runner_groove import runner_attachments
+from .chamfer import CHAMFER_TYPES, ChamferGeometry, feature_chamfer_split, load_chamfer_context
+
+
+_BODY_KEYS = {"行位槽": "slide_body_face_ids", "镶件位": "insert_body_face_ids",
+              "虎口": "tiger_body_face_ids"}
 
 
 class _LabelView:
@@ -61,7 +67,9 @@ class Session:
         self.records: dict[str, dict] = {}
         self.draft: Draft | None = None
         self.similar_cands: list[dict] = []
-        self.text_groups = text_groups if text_groups is not None else text_clusters(model, params)
+        self.text_floor_depths: dict[int, float] = {}
+        self.text_groups = (text_groups if text_groups is not None else
+                            text_clusters(model, params, floor_depths=self.text_floor_depths))
         self.slope = slope if slope is not None else auto_slope(model, params)
         self._preview_cache: dict = {}
         self._context_cache: dict[frozenset[int], list[int]] = {}
@@ -76,6 +84,17 @@ class Session:
         self.global_tiger: dict | None = None
         self.global_slide: dict | None = None
         self.global_insert: dict | None = None
+        self._chamfer_context = None
+        self._chamfer_geom: ChamferGeometry | None = None
+        self._chamfer_manual: dict = {"added": {}, "removed": set(), "selected": {}}
+        self._chamfer_draft: dict | None = None
+        self.chamfer_records: dict[str, dict] = {}
+        self.chamfer_face_feature: dict[int, str] = {}
+        self._chamfer_seq = 0
+        self._chamfer_last_snapshot: dict | None = None
+        self._chamfer_conflicts: list[dict] = []
+        self.clearance_manual_removed: set[int] = set()
+        self._clearance_offered_auto: dict[int, list[int]] = {}
 
     @classmethod
     def open(cls, path: str, params: dict, operator: str = "") -> "Session":
@@ -83,13 +102,18 @@ class Session:
 
     def fresh(self) -> "Session":
         """新建空白标注会话，复用已准备的几何和只读派生结果。"""
-        return Session(self.m, self.params, self.operator,
-                       text_groups=self.text_groups, slope=self.slope)
+        new = Session(self.m, self.params, self.operator,
+                      text_groups=self.text_groups, slope=self.slope)
+        new._chamfer_geom = self._chamfer_geom
+        new.text_floor_depths = self.text_floor_depths
+        return new
 
     # ------------------------------------------------------------ 生长
     def _grow(self, ftype: str, seed: int | None) -> GrowthResult:
         rule = make_rule(ftype, self.params)
         start, ctx = rule.normalize(self.m, seed, self)
+        if ftype == "避空面" and "roles" in ctx:
+            return grow(self.m, rule, start, ctx, self.clearance_labels(), set())
         if any(f in self.labels for f in start) and ftype != "分型面":
             lab = next(self.labels[f] for f in start if f in self.labels)
             raise ValueError(f"种子面已被标注为「{lab}」")
@@ -140,6 +164,244 @@ class Session:
             return t, r, recs
         raise ValueError(str(last_err) if last_err else "无法生长")
 
+    def _slide_records(self):
+        return [r for r in self.records.values() if r.get("feature_type") == "行位槽"]
+
+    def _slide_record_seed_metadata(self, rec):
+        attrs = rec.get("attributes") or {}
+        if "clearance_reliable_seed_faces" in rec:
+            reliable = rec.get("clearance_reliable_seed_faces") or ()
+        elif "clearance_seed_face_ids" in rec:
+            reliable = rec.get("clearance_seed_face_ids") or ()
+        elif attrs.get("reliable_chamfer_faces") is not None:
+            reliable = attrs.get("reliable_chamfer_faces") or ()
+        else:
+            reliable = (set(attrs.get("chamfer_faces") or ())
+                        - set(attrs.get("hole_chamfer_faces") or ()))
+            reliable |= set(rec.get("chamfer_face_ids") or ())
+        pending = rec.get("clearance_pending_chamfer_faces")
+        if pending is None:
+            pending = attrs.get("pending_chamfer_faces") or ()
+        details = rec.get("clearance_chamfer_details") or attrs.get("chamfer_candidate_details") or {}
+        reliable = sorted({int(x) for x in (reliable or ()) if int(x) in self.m.faces})
+        pending = sorted({int(x) for x in (pending or ()) if int(x) in self.m.faces})
+        return reliable, pending, details
+
+    def _slide_active_seed_faces(self, rec):
+        reliable, _, _ = self._slide_record_seed_metadata(rec)
+        out = []
+        for i in reliable:
+            if self.labels.get(i) == "避空面" or "避空面" in self.multi_labels.get(i, ()):
+                continue
+            if self.labels.get(i) in (None, "行位槽"):
+                out.append(i)
+        return out
+
+    def clearance_labels(self):
+        # 行位已分流至倒角/避空种子的面可重用。行位主体仍是屏障，已确认避空不重复生成。
+        labels = dict(self.labels)
+        for rec in self._slide_records():
+            reliable, _, _ = self._slide_record_seed_metadata(rec)
+            seeds = set(reliable) | set(rec.get("chamfer_face_ids") or ())
+            for i in seeds:
+                if labels.get(i) == "行位槽" and "避空面" not in self.multi_labels.get(i, ()):
+                    labels.pop(i, None)
+        return labels
+
+    def clearance_slide_contexts(self):
+        """每个已确认行位槽实例的坐标系、主体面和可靠/待复核倒角种子。"""
+        contexts = []
+        for rec in self._slide_records():
+            attrs = rec.get("attributes") or {}
+            frame = rec.get("slide_frame") or attrs.get("slide_frame")
+            if not frame:
+                continue
+            reliable = self._slide_active_seed_faces(rec)
+            _, pending, details = self._slide_record_seed_metadata(rec)
+            body = rec.get("slide_body_face_ids") or attrs.get("slide_body_faces")
+            if not body:
+                body = rec.get("paint_face_ids") or rec.get("face_ids") or ()
+            # 写层后保留在行位槽组合的可靠倒角也可作为避空起点。
+            # 只在本次计算中解除阻挡，原行位槽记录和组合不变。
+            body = sorted({int(x) for x in body if int(x) in self.m.faces} - set(reliable))
+            contexts.append({
+                "slide_id": rec.get("feature_id") or rec.get("record_id") or "",
+                "frame": frame,
+                "body_faces": body,
+                "reliable_seeds": reliable,
+                "pending_seeds": pending,
+                "details": details,
+            })
+        return contexts
+
+    def clearance_slide_seed_faces(self):
+        """行位槽扩散过程遇到的非孔口倒角面：避空面自动种子。"""
+        seeds = set()
+        for rec in self._slide_records():
+            for i in self._slide_active_seed_faces(rec):
+                if i in self.clearance_manual_removed:
+                    continue
+                seeds.add(i)
+        return sorted(seeds)
+
+    def clearance_manual_removed_faces(self):
+        return sorted(i for i in self.clearance_manual_removed if i in self.m.faces)
+
+    def clearance_vent_candidates(self):
+        """供后续排气口识别读取：避空草稿及已确认记录中的一级排气候选证据。"""
+        out = []
+        seen = set()
+
+        def collect(attrs):
+            for item in (attrs or ()).get("primary_vent_candidates") or ():
+                if not isinstance(item, dict):
+                    continue
+                key = tuple(sorted(int(x) for x in (item.get("faces") or ())))
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                out.append(dict(item))
+
+        if self.draft is not None and self.draft.ftype == "避空面":
+            try:
+                attrs = measure(self.m, "避空面", self.draft.result,
+                                self.faces(), self.params)
+                collect(attrs)
+            except Exception:
+                pass
+        for rec in self.records.values():
+            if rec.get("feature_type") == "避空面":
+                collect(rec.get("attributes"))
+        return sorted(out, key=lambda item: tuple(item.get("faces") or ()))
+
+    def clearance_pending_chamfer_faces(self):
+        pending = set()
+        for rec in self._slide_records():
+            pending.update(self._slide_record_seed_metadata(rec)[1])
+        return sorted(pending)
+
+    def clearance_status(self):
+        """避空面识别前置状态：是否有已确认行位槽及提醒（不禁止继续）。"""
+        slide_faces = {i for i, label in self.labels.items() if label == "行位槽"}
+        slide_records = self._slide_records()
+        preview = bool((self.draft is not None and self.draft.ftype == "行位槽")
+                       or (self.global_slide is not None
+                           and self.global_slide.get("status") == "preview"))
+        ready = bool(slide_faces or slide_records)
+        if ready:
+            warning = None
+        elif preview:
+            warning = ("当前行位槽扩散结果尚未确认；建议先确认行位槽，"
+                       "避空面会自动纳入行位槽遇到的倒角种子。"
+                       "若本模具没有行位槽，可以继续扩散。")
+        else:
+            warning = ("尚未检测到已确认的行位槽扩散。建议先完成行位槽扩散，"
+                       "避空面会自动纳入行位槽遇到的倒角种子；"
+                       "如果本模具没有行位槽，可以继续避空面识别。")
+        return {"slide_ready": ready,
+                "slide_record_count": len(slide_records),
+                "slide_face_count": len(slide_faces),
+                "slide_preview_pending": preview,
+                "slide_seed_faces": self.clearance_slide_seed_faces(),
+                "slide_pending_chamfer_faces": self.clearance_pending_chamfer_faces(),
+                "manual_removed_seed_faces": self.clearance_manual_removed_faces(),
+                "warning": warning}
+
+    def clearance_index(self):
+        from .clearance import ClearanceIndex
+        return ClearanceIndex(
+            self.m, self.params, self.clearance_labels(),
+            slide_seeds=self.clearance_slide_seed_faces(),
+            slide_instances=self.clearance_slide_contexts(),
+            removed_seeds=self.clearance_manual_removed)
+
+    def find_clearance_seeds(self, seed=None):
+        index = self.clearance_index()
+        result = index.search(seed)
+        status = self.clearance_status()
+        pending = set(status.get("slide_pending_chamfer_faces") or ())
+        pending.update(index.pending_chamfer_faces or ())
+        covered_auto = set()
+        for item in getattr(index, "slide_results", ()) or ():
+            pending.update(int(k) for k in (item.get("pending_review") or {}))
+            covered_auto.update(item.get("network_faces") or ())
+        pending -= covered_auto
+        result.update({
+            "slide_ready": status["slide_ready"],
+            "slide_warning": status["warning"],
+            "slide_seed_faces": status["slide_seed_faces"],
+            "slide_preview_pending": status["slide_preview_pending"],
+            "slide_pending_chamfer_faces": status["slide_pending_chamfer_faces"],
+            "pending_chamfer_faces": sorted(x for x in pending if x in self.m.faces),
+            "manual_removed_seed_faces": status["manual_removed_seed_faces"],
+            "vent_auto_seed_faces": sorted(
+                int(region.seed) for region in index.regions
+                if getattr(region, "vent_evidence", None) and region.auto),
+        })
+        offered = {}
+        for cand in result.get("candidates", ()):
+            if not cand.get("auto"):
+                continue
+            face = int(cand["face"])
+            members = cand.get("reliable_seeds") or [face]
+            offered[face] = [int(x) for x in members]
+        self._clearance_offered_auto = offered
+        return result
+
+    def grow_clearances(self, seeds, removed_seeds=(), include_local_relief=True):
+        from .clearance import ClearanceIndex
+        if self.draft is not None:
+            raise ValueError("请先确认或放弃当前结果")
+        seeds = [int(s) for s in (seeds or ())]
+        contexts = self.clearance_slide_contexts()
+        raw_auto = set()
+        for rec in self._slide_records():
+            raw_auto.update(self._slide_active_seed_faces(rec))
+        explicit_removed = {int(x) for x in (removed_seeds or ()) if int(x) in self.m.faces}
+        self.clearance_manual_removed.update(explicit_removed & raw_auto)
+        for seed in seeds:
+            if seed in self.clearance_manual_removed:
+                self.clearance_manual_removed.discard(seed)
+        auto = sorted(raw_auto - self.clearance_manual_removed)
+        all_seeds = list(dict.fromkeys([*seeds, *auto]))
+        labels = self.clearance_labels()
+        index = ClearanceIndex(
+            self.m, self.params, labels, slide_seeds=auto,
+            slide_instances=contexts, removed_seeds=self.clearance_manual_removed)
+        vent_auto = set()
+        for region in index.regions:
+            if getattr(region, "vent_evidence", None) and region.auto:
+                vent_auto.update(int(x) for x in (getattr(region, "reliable_seeds", ())
+                                                  or (region.seed,)))
+        newly_removed = explicit_removed & vent_auto
+        if newly_removed:
+            self.clearance_manual_removed.update(newly_removed)
+            index = ClearanceIndex(
+                self.m, self.params, labels, slide_seeds=auto,
+                slide_instances=contexts, removed_seeds=self.clearance_manual_removed)
+        starts, ctx = index.plan(all_seeds, include_local_relief=include_local_relief,
+                                 removed_seeds=explicit_removed)
+        result = grow(self.m, make_rule("避空面", self.params), starts, ctx, labels, set())
+        pending = set(ctx.get("pending_chamfer_faces") or ())
+        for item in contexts:
+            pending.update(item.get("pending_seeds") or ())
+        pending.update(index.pending_chamfer_faces or ())
+        for item in getattr(index, "slide_results", ()) or ():
+            pending.update(int(k) for k in (item.get("pending_review") or {}))
+        selected = ctx["selected_seeds"]
+        ctx["include_local_relief"] = include_local_relief
+        ctx["local_relief_faces"] = sorted(set(result.faces()).intersection(ctx["local_additions"]))
+        ctx["manual_seed_faces"] = sorted(set(selected) - raw_auto)
+        ctx["reliable_seed_faces"] = auto
+        ctx["removed_seed_faces"] = self.clearance_manual_removed_faces()
+        roles = ctx.get("roles") or {}
+        ctx["pending_chamfer_faces"] = sorted(
+            x for x in pending if x in self.m.faces and x not in roles)
+        seed_face = selected[0] if selected else starts[0]
+        self.draft = Draft("避空面", seed_face, result, ["避空面"])
+        self.draft.manual = True
+        return self.view()
+
     def grow(self, seed: int, ftype: str | None = None, manual: bool = False) -> dict:
         """点击种子面。若存在草稿，先隐式确认上一个特征。
 
@@ -147,13 +409,28 @@ class Session:
         """
         if seed not in self.m.faces:
             raise ValueError(f"面号不存在：{seed}")
-        if seed in self.labels:
+        if seed in self.labels and not (
+                ftype == "避空面" and self.clearance_labels().get(seed) in (None, "孔")):
             raise ValueError(f"该面已标注为「{self.labels[seed]}」（{self.face_feature[seed]}）")
         if self.draft is not None:
             res = self.confirm()
             if res.get("status") == "blocked":
                 return res
         t, r, recs = self._choose(seed, ftype)
+        if t == "避空面":
+            raw_auto = set()
+            for rec in self._slide_records():
+                raw_auto.update(self._slide_active_seed_faces(rec))
+            pending = set(r.ctx.get("pending_chamfer_faces") or ())
+            for item in self.clearance_slide_contexts():
+                pending.update(item.get("pending_seeds") or ())
+            r.ctx["manual_seed_faces"] = [] if seed in raw_auto else [seed]
+            r.ctx["reliable_seed_faces"] = sorted(
+                raw_auto - self.clearance_manual_removed)
+            r.ctx["removed_seed_faces"] = self.clearance_manual_removed_faces()
+            roles = r.ctx.get("roles") or {}
+            r.ctx["pending_chamfer_faces"] = sorted(
+                x for x in pending if x in self.m.faces and x not in roles)
         self.draft = Draft(t, seed, r, recs)
         self.draft.manual = manual
         return self.view()
@@ -196,8 +473,288 @@ class Session:
             self.draft = old_draft
             self.active_followup = old_active
 
+    # ------------------------------------------------------------ 倒角识别与归层
+    def _chamfer_geometry(self, only_faces=None):
+        if only_faces is None:
+            if self._chamfer_geom is None:
+                self._chamfer_geom = ChamferGeometry(self.m, self.params)
+            return self._chamfer_geom
+        if self._chamfer_geom is not None:
+            return self._chamfer_geom.subset(only_faces)
+        return ChamferGeometry(self.m, self.params, only_faces=only_faces)
+
+    def _copy_chamfer_manual(self):
+        return {
+            "added": dict(self._chamfer_manual.get("added", {})),
+            "removed": set(self._chamfer_manual.get("removed", set())),
+            "selected": dict(self._chamfer_manual.get("selected", {})),
+        }
+
+    def _chamfer_labels(self):
+        # Test labels never claim ownership of a face or block feature growth.
+        if self._chamfer_context is None:
+            self._chamfer_context = load_chamfer_context(self.m)
+        return self._chamfer_context | self.labels if self._chamfer_context else self.labels
+
+    def _build_chamfer_result(self, mode, seed_face, include_glue, types):
+        start = time.perf_counter()
+        labels = self._chamfer_labels()
+        cached = self._chamfer_geom is not None
+        geom = self._chamfer_geometry()
+        result = geom.build_result(
+            labels, self.multi_labels, self.records,
+            include_glue=bool(include_glue), types=list(types),
+            seed_face=seed_face if mode == "seed" else None,
+            manual=self._copy_chamfer_manual())
+        result["summary"].update(context_faces=len(self._chamfer_context or {}),
+                                 geometry_cached=cached,
+                                 request_s=round(time.perf_counter() - start, 3))
+        return result
+
+    def _decorate_chamfer_view(self, res, status):
+        out = dict(res)
+        out["status"] = status
+        out["chamfer_conflicts"] = _jsonable(self._chamfer_conflicts)
+        out["confirmed_face_ids"] = sorted({
+            int(f) for rec in self.chamfer_records.values()
+            for f in rec.get("written_face_ids", ())
+        })
+        out["confirmed_records"] = [rec["record_id"] for rec in self.chamfer_records.values()]
+        out["manual_correction"] = {
+            "added": {str(k): v for k, v in self._chamfer_manual.get("added", {}).items()},
+            "removed": sorted(self._chamfer_manual.get("removed", set())),
+            "selected": dict(self._chamfer_manual.get("selected", {})),
+        }
+        return out
+
+    def recognize_chamfers(self, mode: str = "whole", seed_face: int | None = None,
+                           include_glue: bool = False, types=None) -> dict:
+        """Full-model or reference-seed chamfer recognition with unified ownership."""
+        if mode not in ("whole", "seed"):
+            raise ValueError("倒角识别模式必须是 whole 或 seed")
+        type_list = list(types) if types is not None else list(CHAMFER_TYPES)
+        bad = [t for t in type_list if t not in CHAMFER_TYPES]
+        if bad:
+            raise ValueError(f"不支持的倒角类型：{', '.join(map(str, bad))}")
+        if not type_list:
+            raise ValueError("至少选择一种倒角类型（斜倒角/圆倒角）")
+        if mode == "seed":
+            if seed_face is None:
+                raise ValueError("参考种子识别需要点击一个倒角面")
+            seed_face = int(seed_face)
+            if seed_face not in self.m.faces:
+                raise ValueError(f"面号不存在：{seed_face}")
+        else:
+            seed_face = None
+        previous = self._chamfer_draft
+        if (previous is None or previous.get("status") != "preview"
+                or previous.get("mode") != mode or previous.get("seed_face") != seed_face):
+            self._chamfer_manual = {"added": {}, "removed": set(), "selected": {}}
+        res = self._build_chamfer_result(mode, seed_face, include_glue, type_list)
+        res = self._decorate_chamfer_view(res, "preview")
+        self._chamfer_draft = {
+            "mode": mode, "seed_face": seed_face,
+            "include_glue": bool(include_glue), "types": type_list,
+            "result": res, "status": "preview",
+        }
+        return res
+
+    def chamfer_view(self) -> dict:
+        if self._chamfer_draft is None:
+            return {
+                "status": "none", "mode": None, "seed_face": None,
+                "options": {"include_glue": False, "types": list(CHAMFER_TYPES)},
+                "reference": None, "groups": [],
+                "summary": {"geometry_band_count": 0, "group_count": 0,
+                            "candidate_face_count": 0, "selected_face_count": 0,
+                            "pending_face_count": 0},
+                "candidate_face_ids": [], "selected_face_ids": [], "pending_face_ids": [],
+                "chamfer_conflicts": _jsonable(self._chamfer_conflicts),
+                "confirmed_face_ids": sorted({
+                    int(f) for rec in self.chamfer_records.values()
+                    for f in rec.get("written_face_ids", ())}),
+                "confirmed_records": [rec["record_id"] for rec in self.chamfer_records.values()],
+            }
+        return self._decorate_chamfer_view(self._chamfer_draft["result"],
+                                           self._chamfer_draft["status"])
+
+    def edit_chamfers(self, group_id: str | None = None, add=(), remove=(),
+                      select_groups=(), deselect_groups=(), reset: bool = False) -> dict:
+        """Adjust the unconfirmed chamfer draft: per-face add/remove and group toggles."""
+        if self._chamfer_draft is None or self._chamfer_draft.get("status") != "preview":
+            raise ValueError("当前没有待确认的倒角识别结果")
+        result = self._chamfer_draft["result"]
+        groups = {g["group_id"]: g for g in result.get("groups", [])}
+        if group_id is not None and group_id not in groups:
+            raise ValueError(f"倒角结果组不存在：{group_id}")
+        add_set = {int(f) for f in add or ()}
+        remove_set = {int(f) for f in remove or ()}
+        if add_set & remove_set:
+            raise ValueError("同一个面不能同时增加和移除")
+        if (add_set | remove_set) - self.m.faces.keys():
+            raise ValueError("选面不属于当前模型，请重新加载")
+        if select_groups or deselect_groups:
+            for gid in list(select_groups or ()) + list(deselect_groups or ()):
+                if gid not in groups:
+                    raise ValueError(f"倒角结果组不存在：{gid}")
+        if reset:
+            self._chamfer_manual = {"added": {}, "removed": set(), "selected": {}}
+        else:
+            for f in sorted(add_set):
+                gid = group_id
+                if gid is None:
+                    gid = next((g["group_id"] for g in groups.values()
+                                if f in g["candidate_faces"]), None)
+                if gid is None:
+                    raise ValueError(f"面 {f} 不在当前结果组中，请先选择要加入的组")
+                self._chamfer_manual["added"][f] = gid
+                self._chamfer_manual["removed"].discard(f)
+            for f in sorted(remove_set):
+                self._chamfer_manual["added"].pop(f, None)
+                self._chamfer_manual["removed"].add(f)
+            for gid in select_groups or ():
+                self._chamfer_manual["selected"][gid] = True
+            for gid in deselect_groups or ():
+                self._chamfer_manual["selected"][gid] = False
+        draft = self._chamfer_draft
+        res = self._build_chamfer_result(draft["mode"], draft["seed_face"],
+                                         draft["include_glue"], draft["types"])
+        res = self._decorate_chamfer_view(res, "preview")
+        draft["result"] = res
+        return res
+
+    def discard_chamfers(self) -> dict:
+        """Drop only the current temporary chamfer draft/selection."""
+        if self._chamfer_draft is not None and self._chamfer_draft.get("status") == "preview":
+            self._chamfer_draft = None
+            self._chamfer_manual = {"added": {}, "removed": set(), "selected": {}}
+        return {"status": "discarded", "chamfer": self.chamfer_view()}
+
+    def confirm_chamfers(self) -> dict:
+        """Confirm selected chamfer groups and record their final written layer faces."""
+        if self._chamfer_draft is None or self._chamfer_draft.get("status") != "preview":
+            raise ValueError("当前没有待确认的倒角识别结果")
+        draft = self._chamfer_draft
+        # Re-evaluate against the latest labels/records before confirming.
+        res = self._build_chamfer_result(draft["mode"], draft["seed_face"],
+                                         draft["include_glue"], draft["types"])
+        res = self._decorate_chamfer_view(res, "preview")
+        draft["result"] = res
+        chosen = [g for g in res["groups"] if g.get("selected_faces")]
+        if not chosen:
+            raise ValueError("没有已选中的倒角面，请先选择结果组或手工补面")
+        snapshot = {
+            "draft": {
+                "mode": draft["mode"], "seed_face": draft["seed_face"],
+                "include_glue": draft["include_glue"], "types": list(draft["types"]),
+                "result": res, "status": "preview",
+            },
+            "manual": self._copy_chamfer_manual(),
+            "record_ids": set(self.chamfer_records.keys()),
+            "conflicts": list(self._chamfer_conflicts),
+            "multi_labels": {k: list(v) for k, v in self.multi_labels.items()},
+            "chamfer_face_feature": dict(self.chamfer_face_feature),
+        }
+        self._chamfer_last_snapshot = snapshot
+        records = []
+        now = _dt.datetime.now().isoformat(timespec="seconds")
+        for group in chosen:
+            self._chamfer_seq += 1
+            rid = f"CH-{_dt.date.today():%Y%m%d}-{self._chamfer_seq:04d}"
+            written = sorted(int(f) for f in group["selected_faces"])
+            assocs = group.get("functional_associations") or []
+            source_ids = sorted({a.get("feature_id") for a in assocs if a.get("feature_id")})
+            source_types = sorted({a.get("feature_type") for a in assocs if a.get("feature_type")})
+            mc = group.get("manual_correction") or {}
+            manual_used = bool(mc.get("selected_override") is not None
+                               or mc.get("added_faces") or mc.get("removed_faces"))
+            rec = {
+                "record_id": rid, "feature_id": rid, "feature_type": "倒角",
+                "group_id": group["group_id"],
+                "geometry_group_id": group["geometry_group_id"],
+                "type": group["type"], "status": "人工确认",
+                "face_ids": written, "paint_face_ids": written,
+                "written_face_ids": written,
+                "candidate_face_ids": list(group["candidate_faces"]),
+                "main_face_ids": list(group["main_face_ids"]),
+                "connector_face_ids": list(group["connector_face_ids"]),
+                "layer": "倒角",
+                "color": self.params["layer_colors"].get("倒角"),
+                "seed_face_id": draft.get("seed_face"),
+                "attributes": {
+                    "type": group["type"],
+                    "dimensions": group["dimensions"],
+                    "fit_quality": group["fit_quality"],
+                    "supports": group["supports"],
+                },
+                "dimensions": group["dimensions"],
+                "fit_quality": group["fit_quality"],
+                "supports": group["supports"],
+                "functional_associations": assocs,
+                "source_feature_ids": source_ids,
+                "source_feature_types": source_types,
+                "region": group["region"],
+                "glue_status": group["glue_status"],
+                "default_decision": group["default_decision"],
+                "default_reason": group["reason"],
+                "reason": group["reason"],
+                "reasons": group.get("reasons", []),
+                "decision_source": "manual" if manual_used else "default",
+                "manual_correction": mc,
+                "options": dict(res["options"]),
+                "operator": self.operator,
+                "timestamp": now,
+                "rule_version": self.params["rule_version"],
+                "params_version": self.params["params_version"],
+            }
+            self.chamfer_records[rid] = rec
+            records.append(rec)
+            for f in written:
+                self.chamfer_face_feature[f] = rid
+                labels = self.multi_labels.setdefault(f, [])
+                if self.labels.get(f) == "避空面" and "避空面" not in labels:
+                    labels.append("避空面")
+                if "倒角" not in labels:
+                    labels.append("倒角")
+        write_faces = sorted({f for rec in records for f in rec["written_face_ids"]})
+        layer_plan = {
+            "write": [{"layer": "倒角", "faces": write_faces}],
+            "remove_from": {},
+            "records": [{"record_id": rec["record_id"], "feature_type": "倒角",
+                         "layer": "倒角", "layer_face_ids": rec["written_face_ids"],
+                         "chamfer_face_ids": rec["written_face_ids"]} for rec in records],
+        }
+        res = self._decorate_chamfer_view(res, "confirmed")
+        res["layer_plan"] = layer_plan
+        draft["result"] = res
+        draft["status"] = "confirmed"
+        return {"status": "saved", "records": records, "layer_plan": layer_plan,
+                "chamfer": res, "conflicts": _jsonable(self._chamfer_conflicts)}
+
+    def restore_last_chamfer_confirm(self) -> dict:
+        """Restore the unconfirmed draft if writing the confirmed combo failed."""
+        snap = self._chamfer_last_snapshot
+        if snap is None:
+            raise ValueError("没有可恢复的倒角确认")
+        for rid in list(self.chamfer_records):
+            if rid not in snap["record_ids"]:
+                self.chamfer_records.pop(rid, None)
+            else:
+                # Earlier records were not modified by this confirmation.
+                pass
+        self.multi_labels = {k: list(v) for k, v in snap["multi_labels"].items()}
+        self.chamfer_face_feature = dict(snap["chamfer_face_feature"])
+        self._chamfer_draft = snap["draft"]
+        self._chamfer_manual = snap["manual"]
+        self._chamfer_conflicts = snap["conflicts"]
+        self._chamfer_last_snapshot = None
+        out = self.chamfer_view()
+        return {"status": "restored", "chamfer": out}
+
     def set_type(self, ftype: str) -> dict:
         d = self._need_draft()
+        if d.origin == "box" and d.ftype == ftype == "刻字":
+            return self.view()  # 重选同一类型时保持框选范围和手动修正。
         r = self._grow(ftype, d.seed)
         nd = Draft(ftype, d.seed, r, d.recs)
         nd.click_count, nd.type_changed = d.click_count + 1, True
@@ -262,14 +819,16 @@ class Session:
             res = self.confirm()
             if res.get("status") == "blocked":
                 return res
-        hit = [g for g in self.text_groups if set(g) & set(face_ids)]
+        selected = set(face_ids)
+        hit = [g for g in self.text_groups if not selected.isdisjoint(g)]
         if not hit:
             raise ValueError("框选范围内没有刻字小面簇")
-        seed = hit[0][0]
-        r = self._grow("刻字", seed)
+        group = sorted(i for g in hit for i in g)
+        seed = next(i for i in group if i in selected)
+        rule = make_rule("刻字", self.params)
+        start, ctx = rule.start_group(group, self)
+        r = grow(self.m, rule, start, ctx, self.labels, rule.passable)
         d = Draft("刻字", seed, r, ["刻字"])
-        for g in hit[1:]:
-            d.added |= set(g)
         d.origin = "box"
         self.draft = d
         return self.view()
@@ -380,6 +939,19 @@ class Session:
             "truncated": len(details) > detail_limit,
         }
 
+    def _tiger_transitions(self, result, attrs, passed):
+        """保留操作员当前选中的穿越面，不改变主体计数和质量门。"""
+        selected = set(passed)
+        for key in ("bottom_chamfer_faces", "bottom_fillet_faces"):
+            attrs[key] = sorted(selected.intersection(result.ctx.get(key, ())))
+        attrs["transition_faces"] = sorted(selected)
+        # 侧棱窄斜面可能因接近竖直先被当作侧壁。只检查接到过渡带的窄棱。
+        edges = {i for i in attrs.get("wall_faces", ())
+                 if result.reason.get(i) in ("SIDE_WALL", "RING_WALL", "SIDE_WALL_VERTICAL")
+                 and selected.intersection(self.m.neighbors(i))
+                 and narrow_edge(self.m, self.m.faces[i], self.params)}
+        attrs["chamfer_faces"] = sorted(selected | edges)
+
     def view(self) -> dict:
         d = self._need_draft()
         fs = self.faces()
@@ -391,6 +963,7 @@ class Session:
                         if f not in d.removed and f not in attached_map)
         context: list[int] = []
         if d.ftype == "虎口":
+            self._tiger_transitions(d.result, attrs, passed)
             if d.original_context is None:
                 context = self._tiger_context(set(fs) | set(passed))
             else:
@@ -420,6 +993,13 @@ class Session:
             errors = []
         seed_only = bool(d.result.ctx.get("seed_only")) and len(fs) <= 1
         warnings = ["仅种子面，未找到连续槽段，请确认"] if seed_only else []
+        if d.ftype == "刻字" and d.result.ctx.get("skipped_text_groups"):
+            warnings.append(f"已跳过 {d.result.ctx['skipped_text_groups']} 组含已标注面的刻字")
+        if d.ftype == "避空面":
+            st = self.clearance_status()
+            attrs["slide_ready"] = st["slide_ready"]
+            if st["warning"]:
+                warnings.append(st["warning"])
         return {"status": "draft", "feature_type": d.ftype, "seed_face_id": d.seed, "recommended": d.recs,
                 "faces": fs, "passed_faces": passed, "context_faces": context,
                 "attached_faces": attached,
@@ -474,6 +1054,11 @@ class Session:
 
     # ------------------------------------------------------------ 后续特征队列
     def _draft_followups(self, d: Draft, fs: list[int], passed: list[int], attrs: dict) -> list[dict]:
+        if d.ftype == "避空面":
+            from .vent_clearance import primary_candidates
+            d.followups = primary_candidates(self.m, attrs.get("vent_evidence") or {},
+                                            fs, self.labels, self.params)
+            return d.followups
         if d.ftype == "流道":
             return self._runner_followups(d, fs, passed)
         if d.ftype == "水口":
@@ -575,10 +1160,14 @@ class Session:
         for attributes in gate_attrs:
             for transitions in attributes.get("product_transition_by_outlet", {}).values():
                 terminals.update(transitions)
+        # 水口以孔壁为终点时，孔仍能独立归层。型腔出口和大内环不能作为孔种子。
+        terminals = {n for n in terminals if not hole_like(self.m, self.m.faces[n], self.params)}
         occupied.update(terminals)
         boundary = {n for f in gates for n in self.m.neighbors(f)} - occupied
         hole_seeds = {n for n in boundary if hole_like(self.m, self.m.faces[n], self.params)}
         for opening in self.m.hole_openings:
+            if opening.wall_faces.intersection(gates | network):
+                continue
             if opening.support_faces & gates or opening.wall_faces & boundary:
                 hole_seeds.update(opening.wall_faces - occupied)
         rule = make_rule("孔", self.params)
@@ -864,7 +1453,7 @@ class Session:
             "group_count": len(groups),
             "faces": faces,
             "passed_faces": passed,
-            "paint_faces": sorted(set(faces) | set(passed)),
+            "paint_faces": sorted({f for group in groups for f in group["paint_faces"]}),
             "errors": _jsonable(g.get("errors") or []),
         }
 
@@ -976,6 +1565,8 @@ class Session:
                 group["passed_faces"] = sorted(selected & set(base["passed_faces"]))
             result = base["result"]
             attrs = measure(self.m, feature, result, faces, self.params)
+            if feature == "虎口":
+                self._tiger_transitions(result, attrs, group["passed_faces"])
             if feature == "流道":
                 attached = sorted(selected & set(base["attached_faces"]))
                 group.update(attached_faces=attached, attached_roles={
@@ -987,8 +1578,13 @@ class Session:
             gate = (self._global_gate_errors(result, faces, attrs)
                     if feature == "水口" else quality_gate(self.m, feature, attrs))
             if feature in ("虎口", "行位槽", "镶件位"):
-                # 人工补面的虎口/行位槽组：质量门只提示，不阻止确认。
-                manual_group = bool(preview.get("manual")) or bool(add)
+                # 镶件位只放宽实际手选或调整过的组，不影响同一批其他自动组。
+                if feature == "镶件位":
+                    manual_group = bool(base.get("manual") or added or group["removed"])
+                    if not manual_group and not gate and attrs.get("confidence") != "high":
+                        gate.append("该组重新测量后未达到自动确认条件，请人工复核")
+                else:
+                    manual_group = bool(preview.get("manual")) or bool(add)
                 group["gate_errors"] = [] if manual_group else gate
                 group["gate_warnings"] = gate if manual_group else []
                 group["manual"] = manual_group
@@ -1069,6 +1665,7 @@ class Session:
             reserved.update(occupied)
             labels.update({f: "虎口" for f in occupied})
             attrs = measure(self.m, "虎口", result, faces, self.params)
+            self._tiger_transitions(result, attrs, passed)
             gate = quality_gate(self.m, "虎口", attrs)
             groups.append({
                 "group_id": f"GT-{len(groups) + 1:03d}",
@@ -1129,11 +1726,13 @@ class Session:
     def expand_global_slides(self, manual_seed: int, seeds=(), manual: bool = False) -> dict:
         return self._expand_seats("行位槽", manual_seed, seeds, manual)
 
-    def expand_global_inserts(self, manual_seed: int, seeds=(), manual: bool = False) -> dict:
-        return self._expand_seats("镶件位", manual_seed, seeds, manual)
+    def expand_global_inserts(self, manual_seed: int, seeds=(), manual: bool = False,
+                              manual_seeds=None) -> dict:
+        return self._expand_seats("镶件位", manual_seed, seeds, manual, manual_seeds)
 
-    def _expand_seats(self, feature, manual_seed, seeds, manual):
+    def _expand_seats(self, feature, manual_seed, seeds, manual, manual_seeds=None):
         prefix = "GI" if feature == "镶件位" else "GS"
+        explicit = None if manual_seeds is None else set(manual_seeds)
         if self.draft is not None:
             raise ValueError(f"当前还有草稿未确认，不能执行{feature}队列扩散")
         if self.batch:
@@ -1188,6 +1787,10 @@ class Session:
             labels.update({f: feature for f in occupied})
             attrs = measure(self.m, feature, result, faces, self.params)
             gate = quality_gate(self.m, feature, attrs)
+            by_hand = bool(manual) if explicit is None else seed in explicit
+            if (feature == "镶件位" and not by_hand and not gate
+                    and attrs.get("confidence") != "high"):
+                gate.append("该组重新测量后未达到自动确认条件，请人工复核")
             groups.append({
                 "group_id": f"{prefix}-{len(groups) + 1:03d}",
                 "start_seed": seed,
@@ -1196,9 +1799,9 @@ class Session:
                 "passed_faces": [],
                 "paint_faces": faces,
                 "attributes": attrs,
-                "gate_errors": [] if manual else gate,
-                "gate_warnings": gate if manual else [],
-                "manual": manual,
+                "gate_errors": [] if by_hand else gate,
+                "gate_warnings": gate if by_hand else [],
+                "manual": by_hand,
                 "result": result,
             })
         if not groups:
@@ -1569,6 +2172,8 @@ class Session:
                     self.labels[f], self.face_feature[f] = ftype, fid
             else:
                 self.labels[f], self.face_feature[f] = ftype, fid
+                if ftype == "避空面" and f in self.multi_labels and ftype not in self.multi_labels[f]:
+                    self.multi_labels[f].append(ftype)
         self._preview_cache.clear()
         rec = {"feature_id": fid, "feature_type": ftype, "status": status, "face_ids": list(faces),
                "paint_face_ids": list(paint_faces), "seed_face_id": seed, "growth_log": result.trace,
@@ -1579,23 +2184,58 @@ class Session:
                "type_changed": type_changed, "layer": ftype,
                "color": self.params["layer_colors"].get(ftype)}
         self.records[fid] = rec
-        if ftype in ("行位槽", "镶件位"):
-            chamfers = set(attrs.get("chamfer_faces", ())) & set(paint_faces)
-            rec["chamfer_face_ids"] = sorted(chamfers)
-            key = "slide_body_face_ids" if ftype == "行位槽" else "insert_body_face_ids"
-            rec[key] = sorted(set(paint_faces) - chamfers)
+        if ftype in _BODY_KEYS:
+            if ftype == "虎口":
+                self._tiger_transitions(result, rec["attributes"], set(result.passed()) & set(paint_faces))
             if ftype == "镶件位":
                 rec["fixing_face_ids"] = []
                 for face, diameter in zip(attrs.get("fixing_faces", ()), attrs.get("fixing_diameters", ())):
-                    if face in self.labels:
+                    members = attrs.get("fixing_groups", {}).get(str(face), [face])
+                    if any(i in self.labels for i in members):
                         continue
-                    hole = GrowthResult("孔", [face], {face: "in"}, {face: "INSERT_FIXING"})
-                    data = dict(common(self.m, [face]), diameter=diameter, insert_id=fid)
-                    self._make_record("孔", [face], [face], face, hole, data, 0, (), (), False, status)
-                    rec["fixing_face_ids"].append(face)
-        if ftype == "虎口":
-            rec["vertical_face_ids"] = sorted(
-                set(attrs.get("vertical_wall_faces", ())) & set(paint_faces))
+                    hole = GrowthResult("孔", [face], dict.fromkeys(members, "in"),
+                                        dict.fromkeys(members, "INSERT_FIXING"))
+                    data = dict(common(self.m, members), diameter=diameter, insert_id=fid)
+                    self._make_record("孔", members, members, face, hole, data, 0, (), (), False, status)
+                    rec["fixing_face_ids"].extend(members)
+            candidates = set(rec["attributes"].get("chamfer_faces", ())) & set(paint_faces)
+            try:
+                split = feature_chamfer_split(
+                    self.m, self.params, self._chamfer_labels(), self.multi_labels, self.records, rec, self._chamfer_geom)
+                split_ch = set(split.get("chamfer", ())) & candidates
+                split_reasons = split.get("reasons", {})
+            except Exception:
+                # Conservative fallback: keep transitions in the source feature.
+                split_ch = set()
+                split_reasons = {"error": "SPLIT_FALLBACK"}
+            rec["chamfer_candidate_face_ids"] = sorted(candidates)
+            rec["chamfer_face_ids"] = sorted(split_ch)
+            rec["kept_chamfer_face_ids"] = sorted(candidates - split_ch)
+            rec["chamfer_split_reasons"] = split_reasons
+            vertical = set()
+            if ftype == "虎口":
+                vertical = (set(attrs.get("vertical_wall_faces", ())) & set(paint_faces)) - split_ch
+                rec["vertical_face_ids"] = sorted(vertical)
+            key = _BODY_KEYS[ftype]
+            rec[key] = sorted(set(paint_faces) - split_ch - vertical)
+            rec["layer_face_ids"] = rec[key]
+        if ftype == "行位槽":
+            hole_chamfers = set(attrs.get("hole_chamfer_faces") or ())
+            if attrs.get("reliable_chamfer_faces") is not None:
+                reliable = sorted(
+                    int(x) for x in (attrs.get("reliable_chamfer_faces") or ())
+                    if int(x) in self.m.faces and int(x) not in hole_chamfers)
+            else:
+                reliable = sorted(
+                    (set(attrs.get("chamfer_faces") or ()) & set(paint_faces)) - hole_chamfers)
+            pending = sorted(
+                int(x) for x in (attrs.get("pending_chamfer_faces") or ())
+                if int(x) in self.m.faces and int(x) not in hole_chamfers
+                and int(x) not in reliable)
+            rec["clearance_seed_face_ids"] = reliable
+            rec["clearance_reliable_seed_faces"] = reliable
+            rec["clearance_pending_chamfer_faces"] = pending
+            rec["clearance_chamfer_details"] = attrs.get("chamfer_candidate_details") or {}
         if ftype == "流道":
             rec["bridged_hole_face_ids"] = bridge_faces
             rec["attached_runner_face_ids"] = attached
@@ -1757,38 +2397,177 @@ class Session:
             s["type_change_rate"] = round(s["type_changed"] / s["features"], 3)
         return by
 
-    def export(self) -> dict:
+    def _resolve_confirmed_chamfer_record(self, rec: dict):
+        candidates = set(int(f) for f in (rec.get("candidate_face_ids")
+                                          or rec.get("face_ids") or ()))
+        if not candidates:
+            return [], rec.get("default_decision"), rec.get("reason"), rec.get("region"), None
+        main_faces = set(int(f) for f in (rec.get("main_face_ids") or ())) or candidates
+        geom = self._chamfer_geometry(main_faces)
+        mc = rec.get("manual_correction") or {}
+        overlay_added = {int(f) for f in mc.get("added_faces", ())}
+        overlay_removed = {int(f) for f in mc.get("removed_faces", ())}
+        group_id = rec.get("group_id")
+        manual = {
+            "added": {f: group_id for f in overlay_added},
+            "removed": set(overlay_removed),
+            "selected": {},
+        }
+        if group_id and mc.get("selected_override") is not None:
+            manual["selected"][group_id] = bool(mc["selected_override"])
+        opts = rec.get("options") or {}
+        res = geom.build_result(
+            self._chamfer_labels(), self.multi_labels, self.records,
+            include_glue=bool(opts.get("include_glue", False)),
+            types=opts.get("types") or list(CHAMFER_TYPES),
+            seed_face=None, manual=manual)
+        seg, best = None, (-1, -1)
+        for g in res["groups"]:
+            overlap = len(candidates & set(g["candidate_faces"]))
+            if (g["group_id"] == group_id or g["geometry_group_id"] == rec.get("geometry_group_id")
+                    or overlap > 0):
+                score = (overlap, 1 if g["group_id"] == group_id else 0)
+                if score > best:
+                    seg, best = g, score
+        if seg is not None:
+            effective = set(seg["selected_faces"])
+            for f in overlay_added:
+                if f in self.m.faces and f not in overlay_removed:
+                    effective.add(f)
+            effective -= overlay_removed
+            decision, reason, region = seg["default_decision"], seg["reason"], seg["region"]
+        else:
+            effective = set(rec.get("written_face_ids") or ())
+            decision = rec.get("default_decision")
+            reason = rec.get("reason")
+            region = rec.get("region")
+        prior = set(int(f) for f in (rec.get("written_face_ids") or ()))
+        conflict = None
+        # 独立倒角工序可以与避空重叠，保留工程师已确认的倒角。
+        effective.update(f for f in prior if self.labels.get(f) == "避空面")
+        if effective != prior:
+            conflict = {
+                "record_id": rec.get("record_id"), "group_id": group_id,
+                "previous_faces": sorted(prior), "current_faces": sorted(effective),
+                "reason": "后续功能标注或规则变化改变了已确认倒角的归层结果，请复核",
+            }
+        return sorted(effective), decision, reason, region, conflict
+
+    def _resolve_all_layers(self):
         layers = {}
         for f, t in self.labels.items():
             layers.setdefault(t, set()).add(f)
+        for i, types in self.multi_labels.items():
+            if "避空面" in types:
+                layers.setdefault("避空面", set()).add(i)
         for k in ("平坦面", "浅滩面", "陡峭面", "垂直面", "倒角"):
-            faces = layers.setdefault(k, set())
-            if not isinstance(faces, set):
-                faces = set(faces)
-                layers[k] = faces
-            faces.update(self.slope[k])
+            layers.setdefault(k, set())
+            if k != "倒角":
+                layers[k].update(self.slope[k])
+        # Legacy slope chamfer candidates are diagnostic only; never re-enter
+        # the exported chamfer layer automatically.
+        plan_records = {}
+        conflicts = []
         for rec in self.records.values():
-            if rec.get("feature_type") in ("行位槽", "镶件位"):
-                # 整槽参与拓扑，导出只拆分本记录最终持有的面。
-                owned = {f for f in rec["paint_face_ids"]
-                         if self.face_feature.get(f) == rec["feature_id"]}
-                chamfers = owned.intersection(rec.get("chamfer_face_ids", ()))
-                layers.setdefault(rec["feature_type"], set()).difference_update(chamfers)
-                layers["倒角"].difference_update(owned - chamfers)
+            ftype = rec.get("feature_type")
+            fid = rec.get("feature_id")
+            if ftype in _BODY_KEYS:
+                owned = {f for f in rec.get("paint_face_ids", ())
+                         if self.face_feature.get(f) == fid}
+                at = rec.get("attributes") or {}
+                candidates = set(int(f) for f in (
+                    rec.get("chamfer_candidate_face_ids")
+                    or rec.get("chamfer_face_ids")
+                    or at.get("chamfer_faces") or ()))
+                try:
+                    split = feature_chamfer_split(
+                        self.m, self.params, self._chamfer_labels(), self.multi_labels,
+                        self.records, rec, self._chamfer_geom)
+                    chamfers = owned & set(split.get("chamfer", ()))
+                    keep_ch = owned & set(split.get("keep", ()))
+                except Exception:
+                    chamfers, keep_ch = set(), owned & candidates
+                if ftype == "行位槽":
+                    shared = {i for i in rec.get("chamfer_face_ids", ())
+                              if i in owned and "避空面" in self.multi_labels.get(i, ())}
+                    chamfers.update(shared)
+                    keep_ch.difference_update(shared)
+                rec["chamfer_face_ids"] = sorted(chamfers)
+                rec["kept_chamfer_face_ids"] = sorted(keep_ch)
+                key = _BODY_KEYS[ftype]
+                vertical = set()
+                if ftype == "虎口":
+                    vertical = owned.intersection(at.get("vertical_wall_faces", ())) - chamfers
+                    rec["vertical_face_ids"] = sorted(vertical)
+                    layers["垂直面"].update(vertical)
+                    layers["垂直面"].difference_update(chamfers)
+                rec[key] = sorted(owned - chamfers - vertical)
+                rec["layer_face_ids"] = rec[key]
+                layers.setdefault(ftype, set()).difference_update(chamfers | vertical)
                 layers["倒角"].update(chamfers)
+                plan_records[fid] = {
+                    "record_id": fid, "feature_type": ftype, "layer": ftype,
+                    "layer_face_ids": rec[key], "chamfer_face_ids": sorted(chamfers),
+                    "kept_chamfer_face_ids": sorted(keep_ch),
+                }
+                if ftype == "虎口":
+                    plan_records[fid]["vertical_face_ids"] = sorted(vertical)
                 continue
-            if rec.get("feature_type") != "虎口":
-                continue
-            vertical = set(rec.get("vertical_face_ids") or ())
-            if not vertical:
-                continue
-            layers.setdefault("虎口", set()).difference_update(vertical)
-            layers.setdefault("垂直面", set()).update(vertical)
+            if ftype:
+                rec.setdefault("layer_face_ids", list(rec.get("paint_face_ids", ())))
+                plan_records[fid] = {
+                    "record_id": fid, "feature_type": ftype, "layer": ftype,
+                    "layer_face_ids": rec["layer_face_ids"],
+                    "chamfer_face_ids": list(rec.get("chamfer_face_ids") or ()),
+                }
+        # Confirmed independent chamfer records are re-evaluated against current
+        # labels/records; changes are exposed as conflicts rather than silently
+        # rewriting the engineer's choice.
+        for rid, rec in self.chamfer_records.items():
+            effective, decision, reason, region, conflict = self._resolve_confirmed_chamfer_record(rec)
+            prior = list(rec.get("written_face_ids") or ())
+            rec["layer_face_ids"] = effective
+            rec["resolved_face_ids"] = effective
+            rec["current_default_decision"] = decision
+            rec["current_reason"] = reason
+            rec["current_region"] = region
+            rec["conflicts"] = [conflict] if conflict else []
+            if conflict:
+                conflicts.append(conflict)
+            layers["倒角"].update(effective)
+            plan_records[rid] = {
+                "record_id": rid, "feature_type": "倒角", "layer": "倒角",
+                "group_id": rec.get("group_id"),
+                "layer_face_ids": effective, "chamfer_face_ids": effective,
+                "written_face_ids": prior,
+                "conflicts": [conflict] if conflict else [],
+            }
+        layers.setdefault("倒角", set())
+        self._chamfer_conflicts = conflicts
+        plan = {
+            "layers": {k: {"faces": sorted(v), "color": self.params["layer_colors"].get(k)}
+                       for k, v in layers.items()},
+            "records": plan_records,
+            "write": [{"layer": "倒角", "faces": sorted(layers["倒角"])}],
+            "conflicts": _jsonable(conflicts),
+        }
+        return layers, plan, conflicts
+
+    def export(self) -> dict:
+        layers, plan, conflicts = self._resolve_all_layers()
         return {"model": self.m.path, "rule_version": self.params["rule_version"],
                 "params_version": self.params["params_version"],
                 "layers": {k: {"faces": sorted(v), "color": self.params["layer_colors"].get(k)} for k, v in layers.items()},
-                "slope_auto": self.slope, "multi_labels": {str(k): v for k, v in self.multi_labels.items()},
-                "records": list(self.records.values()), "coverage": self.coverage(),
+                "layer_plan": plan,
+                "slope_auto": self.slope,
+                "slope_chamfer_candidates": sorted(self.slope.get("倒角", ())),
+                "multi_labels": {str(k): v for k, v in self.multi_labels.items()},
+                "records": _jsonable(list(self.records.values())),
+                "chamfer_records": _jsonable(list(self.chamfer_records.values())),
+                "chamfer": {"records": _jsonable(list(self.chamfer_records.values())),
+                            "conflicts": _jsonable(conflicts),
+                            "selected_face_ids": sorted(layers.get("倒角", ()))},
+                "coverage": self.coverage(),
                 "click_report": self.click_report(),
                 "pending_followups": _jsonable(self.pending_followups)}
 
