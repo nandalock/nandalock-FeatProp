@@ -482,6 +482,60 @@ def test_continuous_clearance_bfs_expands_transitions_and_stops(monkeypatch):
     assert result["diagnostics"].get(8) == "MANUAL_REMOVED_SEED"
 
 
+def test_round_chamfer_uses_relative_width_and_area_allowance(monkeypatch):
+    from semiface import clearance as clearance_mod
+    from semiface.clearance import ClearanceIndex
+    from semiface.slide_groove import frame_to_dict, frame_from_dict, slide_link_config
+
+    faces = {
+        1: _fake_face(1, (0, 10, 0, 10, -20, -18), area=100.0),
+        2: _fake_face(2, (10, 12, 10, 30, -10, -8), area=4.0, normal=(0, 1, 0)),
+        3: _fake_face(3, (12, 14, 10, 30, -10, -8), area=4.0, normal=(0, 1, 0)),
+        4: _fake_face(4, (14, 16, 10, 30, -10, -8), area=110.0, normal=(0, 1, 0)),
+        5: _fake_face(5, (16, 18, 10, 30, -10, -8), area=4.0, normal=(0, 1, 0)),
+    }
+    links = [(1, 2, 4.0, "concave"), (2, 3, 8.0, "tangent"),
+             (3, 4, 2.0, "tangent"), (4, 5, 2.0, "tangent")]
+    model = _FakeModel(faces, links)
+
+    def fake_measure(m, params, fid, *, cp_override=None, include_outer=True):
+        if fid == 2:
+            return {"type": "斜倒角", "width": 2.5, "length": 8.0,
+                    "fit_quality": 1.0, "width_cv": 0.0, "angles_deg": [45, 45],
+                    "radius": None, "convex": False, "support_a": (1,),
+                    "support_b": (20,)}
+        if fid in (3, 4):
+            return {"type": "圆倒角", "width": 3.4, "length": 8.0,
+                    "fit_quality": 1.0, "width_cv": 0.0, "angles_deg": None,
+                    "radius": 3.0, "convex": False, "support_a": (2,),
+                    "support_b": (20,)}
+        if fid == 5:
+            return {"type": "圆倒角", "width": 3.8, "length": 8.0,
+                    "fit_quality": 1.0, "width_cv": 0.0, "angles_deg": None,
+                    "radius": 3.0, "convex": False, "support_a": (4,),
+                    "support_b": (20,)}
+        return None
+
+    monkeypatch.setattr(clearance_mod, "measure_chamfer_face", fake_measure)
+    frame = frame_from_dict(frame_to_dict(_fake_frame()))
+    idx = ClearanceIndex.__new__(ClearanceIndex)
+    idx.model, idx.faces = model, faces
+    idx.params = load_params()
+    idx.cfg = idx.params["features"]["避空面"]
+    idx.link_cfg = slide_link_config(idx.params)
+    idx.tol = 0.01
+    idx.labels = {}
+    idx.removed_seeds = set()
+    idx._chamfer_cache = {}
+    inst = {"slide_id": "SLIDE-1", "frame": frame, "body_faces": [1],
+            "reliable_seeds": [2], "pending_seeds": [], "details": {}}
+    result = idx._expand_slide_instance(inst, {1})
+    assert set(result["network_faces"]) == {2, 3, 4}
+    assert result["basis"][3]["type"] == "圆倒角"
+    assert result["basis"][4]["type"] == "圆倒角"
+    assert 5 not in result["network_faces"]
+
+
 def test_region_transition_expansion_handles_split_connectors_and_stops():
     from semiface.clearance import ClearanceIndex, Region
     normal_a = (0.0, 0.75, 0.66)

@@ -84,6 +84,7 @@ class Session:
         self.global_tiger: dict | None = None
         self.global_slide: dict | None = None
         self.global_insert: dict | None = None
+        self._parting_glue = None
         self._chamfer_context = None
         self._chamfer_geom: ChamferGeometry | None = None
         self._chamfer_manual: dict = {"added": {}, "removed": set(), "selected": {}}
@@ -803,6 +804,20 @@ class Session:
                 raise ValueError(f"请保留可测量的主体面。{exc}") from exc
             raise
 
+    def find_parting_seeds(self, seed: int) -> dict:
+        from .parting import PartingSearch
+        if self.draft is not None:
+            raise ValueError("请先确认或放弃当前草稿")
+        return PartingSearch(self).search(seed)
+
+    def grow_parting(self, seeds, removed_seeds=(), manual_seeds=()) -> dict:
+        from .parting import PartingSearch
+        if self.draft is not None:
+            raise ValueError("请先确认或放弃当前草稿")
+        result = PartingSearch(self).expand(seeds, removed_seeds, manual_seeds)
+        self.draft = Draft("分型面", result.start[0], result, ["分型面"])
+        return self.view()
+
     def complement_parting(self) -> dict:
         if self.draft is not None:
             res = self.confirm()
@@ -1084,7 +1099,9 @@ class Session:
         runner_network = set(v["faces"]) | attached
         passed = set(v.get("passed_faces") or ())
         gate_sources = set(v["faces"]) | {
-            f for f in attached if attached_map[f].get("role") != "low_level"
+            f for f in attached
+            if attached_map[f].get("role") not in ("low_level", "terminal_cap",
+                                                   "terminal_sliver")
         }
         runner_top = max(float(self.m.faces[f].zmax) for f in v["faces"]) if v["faces"] else None
         candidates = [
@@ -1115,7 +1132,7 @@ class Session:
             except ValueError:
                 pass
             else:
-                attached = (flow.ctx.get("open_shell_groove") or {}).get("attached_faces") or {}
+                attached = runner_attachments(flow)
                 network.update(flow.faces())
                 network.update(attached)
                 passed.update(set(flow.passed()) - attached.keys())
@@ -1565,6 +1582,9 @@ class Session:
                 group["passed_faces"] = sorted(selected & set(base["passed_faces"]))
             result = base["result"]
             attrs = measure(self.m, feature, result, faces, self.params)
+            if feature == "镶件位" and groups and groups[0]["start_seed"] == preview.get("reference_seed"):
+                from .insert_pocket import apply_insert_reference
+                apply_insert_reference(groups[0]["attributes"], attrs, self.params)
             if feature == "虎口":
                 self._tiger_transitions(result, attrs, group["passed_faces"])
             if feature == "流道":
@@ -1730,9 +1750,41 @@ class Session:
                               manual_seeds=None) -> dict:
         return self._expand_seats("镶件位", manual_seed, seeds, manual, manual_seeds)
 
+    def _insert_batch_plans(self, seeds):
+        """标记占用前先核对底面归属，允许先点台阶、后点下层底面。"""
+        rule = make_rule("镶件位", self.params)
+        plans = {}
+        for seed in seeds:
+            if seed in self.labels:
+                continue
+            try:
+                _, ctx = rule.normalize(self.m, seed, self)
+            except ValueError:
+                # 失败的面仍交给正常扩散路径报告，或由另一座的已验证轮廓收进。
+                continue
+            plans[seed] = ctx
+        choices = {}
+        for seed, own in plans.items():
+            if "through" in own:
+                choices[seed] = own
+                continue
+            floor = own["floor"]
+            # 共用一张墙不足以合并。父轮廓须实际到达点击面，并把子底面认作支撑。
+            eligible = [ctx for ctx in plans.values() if "through" not in ctx
+                        and seed in ctx["insert_plan"]
+                        and ctx["insert_plan"].get(floor) in ("INSERT_FLOOR", "INSERT_STEP")]
+            if eligible:
+                choices[seed] = min(eligible, key=lambda c: (
+                    -sum(i in c["insert_plan"] for i in seeds),
+                    float(self.m.faces[c["floor"]].zmin),
+                    -len(c["insert_plan"]), c["floor"]))
+        return choices
+
     def _expand_seats(self, feature, manual_seed, seeds, manual, manual_seeds=None):
         prefix = "GI" if feature == "镶件位" else "GS"
         explicit = None if manual_seeds is None else set(manual_seeds)
+        reference_seed = (manual_seed if feature == "镶件位" and
+                          (explicit is None or manual_seed in explicit) else None)
         if self.draft is not None:
             raise ValueError(f"当前还有草稿未确认，不能执行{feature}队列扩散")
         if self.batch:
@@ -1759,6 +1811,7 @@ class Session:
         ordered = ordered[:1] + sorted(ordered[1:],
                                        key=lambda s: (-float(self.m.faces[s].area), s))
 
+        plans = self._insert_batch_plans(ordered) if feature == "镶件位" and len(ordered) > 1 else {}
         labels = dict(self.labels)
         reserved: set[int] = set()
         consumed: set[int] = set()
@@ -1768,7 +1821,13 @@ class Session:
             if seed in labels or seed in reserved or seed in consumed:
                 continue
             try:
-                result = self._grow_with_labels(feature, seed, labels)
+                ctx = plans.get(seed)
+                if ctx is not None and reserved.isdisjoint(ctx["insert_plan"]):
+                    rule = make_rule(feature, self.params)
+                    ctx = dict(ctx, blocked=frozenset(labels))
+                    result = grow(self.m, rule, [seed], ctx, labels, rule.passable)
+                else:
+                    result = self._grow_with_labels(feature, seed, labels)
             except ValueError as exc:
                 errors.append({"seed_face": seed, "message": str(exc)})
                 continue
@@ -1786,6 +1845,11 @@ class Session:
             reserved.update(occupied)
             labels.update({f: feature for f in occupied})
             attrs = measure(self.m, feature, result, faces, self.params)
+            if feature == "镶件位":
+                attrs["merged_seeds"] = sorted(occupied.intersection(ordered))
+            if reference_seed is not None and groups and groups[0]["start_seed"] == reference_seed:
+                from .insert_pocket import apply_insert_reference
+                apply_insert_reference(groups[0]["attributes"], attrs, self.params)
             gate = quality_gate(self.m, feature, attrs)
             by_hand = bool(manual) if explicit is None else seed in explicit
             if (feature == "镶件位" and not by_hand and not gate
@@ -1812,6 +1876,7 @@ class Session:
             "seed_faces": ordered, "groups": groups, "errors": errors,
         }
         if feature == "镶件位":
+            preview["reference_seed"] = reference_seed
             self.global_insert = preview
         else:
             self.global_slide = preview
@@ -1873,7 +1938,8 @@ class Session:
             roles = group.get("attached_roles") or {}
             sources = set(group["faces"]) | {
                 f for f in group["attached_faces"]
-                if roles.get(str(f)) != "low_level"
+                if roles.get(str(f)) not in ("low_level", "terminal_cap",
+                                             "terminal_sliver")
             }
             runner_top = (max(float(self.m.faces[f].zmax) for f in group["faces"])
                           if group["faces"] else None)

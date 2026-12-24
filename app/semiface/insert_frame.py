@@ -53,7 +53,8 @@ class _Projected(Mapping):
 
 def local_model(m, seed, axis, params):
     origin = m.faces[seed].centroid
-    y = unit(np.cross(axis, (1., 0., 0.)))
+    helper = (1., 0., 0.) if abs(axis[0]) < 1. else (0., 1., 0.)
+    y = unit(np.cross(axis, helper))
     basis = np.column_stack((np.cross(y, axis), y, axis))
 
     def position(points):

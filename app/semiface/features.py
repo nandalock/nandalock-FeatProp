@@ -7,7 +7,7 @@
 - ``reject``：不纳入、不继续；
 - ``stop``：不纳入、不继续，轨迹记为停止。
 
-扩散不比较数值代价，也不使用代价阈值；规则只按几何条件和动作决定是否继续。
+扩散按规则返回的动作继续。局部几何评分仅用于对应规则，不累计路径代价。
 """
 from __future__ import annotations
 
@@ -21,8 +21,9 @@ from .geometry import Model
 from .engraving import text_clusters
 from .grow import grow
 from .patches import CONTINUOUS, COPLANAR, WALL_RING
-from .runner_groove import (grow_low_runner_faces, low_runner_limits, lower_runner_seeds,
+from .runner_groove import (RoundFlow, grow_low_runner_faces, low_runner_limits, lower_runner_seeds,
                             recover_groove, runner_attachments, seed_section)
+from .runner_terminal import detect_runner_terminals
 from .slide_groove import slide_context, step_allowed
 
 POCKET_TYPES = ("坑位", "镶件位")
@@ -472,7 +473,13 @@ class RunnerRule(Rule):
                 patches = edge_patches(m, channel, session.labels, self.params)
                 return [seed], {"fragment_channel": channel, "runner_attachments": patches}
         if runner_body(f, self.params):
-            return [seed], {"radius": f.radius}
+            flow = RoundFlow(self.params)
+            flow.observe(m, f)
+            return [seed], {"radius": f.radius, "round_flow": flow}
+        if f.stype == "bspline" and not self._boundary(f):
+            flow = RoundFlow(self.params)
+            if flow.spline_ports(m, f):
+                return [seed], {"radius": seed_section(m, seed, self.params).radius, "round_flow": flow}
         if not self._boundary(f):
             for n in m.neighbors(seed):
                 neighbor = m.faces[n]
@@ -504,16 +511,46 @@ class RunnerRule(Rule):
         members = set(result.faces())
         sources = (members.intersection(recovered["section_faces"]) if recovered is not None
                    else {n for n in members if runner_body(m.faces[n], self.params)})
+        lettering = {i for group in getattr(session, "text_groups", ()) for i in group}
+        flow = result.ctx.get("round_flow")
+        if flow and flow.torus_pending:
+            flow.complete_torus(m, result, session.labels, lettering)
+            members = set(result.faces())
+        terminal = {}
+        if recovered is None:
+            terminal, terminal_log = detect_runner_terminals(
+                m, result, session.labels, self.params)
+            if terminal_log:
+                result.ctx["runner_terminal_candidates"] = terminal_log
+            if terminal:
+                result.ctx["runner_attachments"] = runner_attachments(result) | terminal
+                result.trace = [row for row in result.trace if row["face"] not in terminal]
+                for fid, info in sorted(terminal.items()):
+                    source = info["from"]
+                    edge = m.edge(source, fid)
+                    reason = ("RUNNER_TERMINAL_CAP" if info.get("role") == "terminal_cap"
+                              else "RUNNER_TERMINAL_SLIVER")
+                    result.trace.append({
+                        "face": fid, "from": source, "action": "accept", "reason": reason,
+                        "mode": "attached", "edge": str(edge), "edge_ids": list(edge.edge_ids),
+                        "source_runner": info.get("source"), "terminal_score": info.get("score"),
+                        "terminal_scores": info.get("scores")})
+                result.trace.sort(key=lambda row: (row["face"], row["action"]))
         seeds, rim = lower_runner_seeds(m, sources, self.params)
         attached = runner_attachments(result)
         structural = members | attached.keys()
         passed = set(result.passed()) - attached.keys()
-        excluded = structural | passed | rim | session.labels.keys()
+        # 字底和字壁由会话预先识别，即使没有确认刻字也不能从承载平台回灌。
+        hosts = {i for i in seeds if not lettering.isdisjoint(m.neighbors(i))}
+        excluded = structural | passed | rim | session.labels.keys() | lettering | hosts
+        if "round_flow" in result.ctx:
+            excluded.update(result.ctx["round_flow"].rejected - members)
         if not (seeds.keys() - excluded):
             return
 
         gate_sources = members | {fid for fid, info in attached.items()
-                                  if info.get("role") != "low_level"}
+                                  if info.get("role") not in ("low_level", "terminal_cap",
+                                                               "terminal_sliver")}
         runner_top = max(float(m.faces[f].zmax) for f in members) if members else None
         candidates = gate_candidates(m, structural, passed, session, self.params,
                                      source_faces=gate_sources, runner_top=runner_top)
@@ -550,6 +587,8 @@ class RunnerRule(Rule):
             reasons[fid] = "LOW_RUNNER_RIM"
         for fid, label in session.labels.items():
             reasons[fid] = f"LABELED_BARRIER:{label}"
+        for fid in lettering | hosts:
+            reasons[fid] = "RUNNER_TEXT_BARRIER"
         for fid in candidate_seeds:
             reasons[fid] = "GATE_CANDIDATE"
         for fid in candidate_outlets:
@@ -687,6 +726,90 @@ class RunnerRule(Rule):
                 and abs(float(cylinder.axis_dir @ bend.axis_dir))
                 <= math.sin(math.radians(self.params["geometry"]["coaxial_angle_tol_deg"])))
 
+    def _bend_section(self, m, bend, other):
+        """Check a semicircular port in the local frame of a swept arc, including vertical turns."""
+        if (not self._bend(bend) or not other.concave or not self._same_radius(bend, other)
+                or not bend.major_radius or self._boundary(other)):
+            return False
+        cfg = self.P["round_flow"]
+        r = bend.radius
+        tol = self.params["geometry"]["mesh_deflection"] + self._line_tol
+        for eid in m.edge(bend.id, other.id).edge_ids:
+            seam = m.topology_edges.get(eid)
+            if seam is None or len(seam.endpoints) != 2:
+                continue
+            ends = np.asarray(seam.endpoints)
+            if (np.linalg.norm(ends[1] - ends[0]) < 2 * r * cfg["bend_chord_ratio"]
+                    or abs(seam.length - math.pi * r) > math.pi * r * cfg["bend_arc_error"] + tol):
+                continue
+            # On a torus the centreline is the major circle, not the revolution axis.
+            mid = ends.mean(axis=0)
+            for face in (bend, other):
+                if face.stype == "sphere":
+                    gap = np.linalg.norm(mid - face.axis_loc)
+                elif face.stype == "torus":
+                    delta = mid - face.axis_loc
+                    height = float(delta @ face.axis_dir)
+                    radial = np.linalg.norm(delta - height * face.axis_dir)
+                    gap = math.hypot(height, radial - face.major_radius)
+                else:
+                    gap = self._axis_distance(face, mid)
+                if gap > r * cfg["bend_center_ratio"] + tol:
+                    break
+            else:
+                return True
+        return False
+
+    def _torus_port(self, m, start, opposite, labels):
+        """Find an independent semicircular outlet through trimmed pieces of this arm."""
+        seen = {start.id, opposite.id}
+        pending = deque([(start, 0)])
+        while pending:
+            part, depth = pending.popleft()
+            for n in m.neighbors(part.id):
+                if n == opposite.id or n in labels or m.edge(part.id, n).etype != "tangent":
+                    continue
+                other = m.faces[n]
+                if (other.stype not in ("cylinder", "torus") or not other.concave
+                        or self._boundary(other) or not other.radius
+                        or (other.stype == "torus" and not other.major_radius)
+                        or not self._same_radius(start, other)):
+                    continue
+                if self._bend_section(m, part, other):
+                    return (part.id, n)
+                if (n not in seen and other.stype == "torus"
+                        and depth + 1 < self.P["round_flow"]["torus_port_hops"]):
+                    seen.add(n)
+                    pending.append((other, depth + 1))
+        return None
+
+    def _swept_join(self, m, a, b, edge):
+        # A cut across the mouth of a diving turn may be convex. Require another
+        # independently supported port on the bend before crossing that edge.
+        if self._bend(b):
+            a, b = b, a
+        if self._bend(a):
+            if b.stype == "sphere":
+                return edge.etype == "tangent" and self._bend_section(m, a, b)
+            if not self._cylinder(b) or not self._bend_section(m, a, b):
+                return False
+            return any(n != b.id and m.faces[n].stype in ("torus", "sphere")
+                       and m.edge(a.id, n).etype == "tangent"
+                       and self._bend_section(m, a, m.faces[n]) for n in m.neighbors(a.id))
+        if b.stype == "sphere":
+            a, b = b, a
+        if a.stype != "sphere" or not self._cylinder(b) or not a.concave:
+            return False
+        # Cropped spherical elbow between a straight channel and its first swept piece.
+        cfg = self.P["round_flow"]
+        if (not self._same_radius(a, b)
+                or self._axis_distance(b, a.axis_loc) > cfg["sphere_offset"] * b.radius
+                or min(map(abs, self._axial_span(b, a.axis_loc))) > b.radius
+                or edge.length < cfg["branch_min_edge"] * b.radius):
+            return False
+        return any(self._bend(m.faces[n]) and m.edge(a.id, n).etype == "tangent"
+                   and self._bend_section(m, m.faces[n], a) for n in m.neighbors(a.id))
+
     def _sphere_join(self, m, sphere, cylinder, edge):
         if not sphere.concave or self._axis_distance(cylinder, sphere.axis_loc) > self._line_tol:
             return False
@@ -702,6 +825,9 @@ class RunnerRule(Rule):
     def _join(self, m, a, b, edge):
         if self._boundary(a) or self._boundary(b):
             return None
+        if ((a.stype in ("torus", "sphere") or b.stype in ("torus", "sphere"))
+                and self._swept_join(m, a, b, edge)):
+            return "ROUND_FLOW_BEND"
         if self._cylinder(b) and not self._cylinder(a):
             a, b = b, a
         if self._cylinder(a):
@@ -792,6 +918,9 @@ class RunnerRule(Rule):
             return "reject", "CHANNEL_BOUNDARY"
         recovered = ctx.get("open_shell_groove")
         if recovered is not None:
+            flow = ctx.get("round_flow")
+            if flow and flow.links.get(tuple(sorted((frm, to)))) == "stop":
+                return "reject", "ROUND_FLOW_STOP"
             if (frm, to) in recovered.get("transition_links", ()):
                 return "pass", "JUNCTION_TRANSITION"
             if (frm, to) in recovered["links"] and to not in labels:
@@ -813,6 +942,29 @@ class RunnerRule(Rule):
                 if self._has_hole_outlet(m, b, a, labels):
                     return "pass", "LABELED_PASS:孔" if labeled_hole else "BRIDGE_HOLE"
             return "reject", "HOLE_NO_REJOIN"
+        if (a.stype in ("cylinder", "torus", "bspline")
+                and b.stype in ("cylinder", "torus", "bspline")
+                and not self._boundary(b) and to not in labels):
+            flow = ctx.get("round_flow")
+            if flow is None:
+                flow = ctx["round_flow"] = RoundFlow(self.params)
+            if (edge.etype == "convex" and self._bend(a) and self._bend(b)
+                    and not self._boundary(a)):
+                if flow.torus_branch(m, a, b, labels, self._torus_port):
+                    return "in", "ROUND_FLOW_TORUS_BRANCH"
+                return "reject", "ROUND_FLOW_TORUS_STOP"
+            if {a.stype, b.stype} == {"cylinder", "bspline"}:
+                patch, cylinder = (a, b) if a.stype == "bspline" else (b, a)
+                if cylinder.id in flow.spline_ports(m, patch):
+                    return "in", "ROUND_FLOW_SPLINE_JUNCTION"
+            first = flow.observe(m, a)
+            second = flow.observe(m, b)
+            if first and second:
+                decision = flow.link(m, frm, to, first, second)
+                if decision == "stop":
+                    return "reject", "ROUND_FLOW_STOP"
+                if decision == "branch" or (decision == "advance" and edge.etype == "tangent"):
+                    return "in", "ROUND_FLOW_" + decision.upper()
         return self.step(m, frm, to, edge, ctx, "in")
 
     def step(self, m, frm, to, e, ctx, frm_mode):
@@ -1734,33 +1886,34 @@ class GlueRule(Rule):
         return "in", "TANGENT" if e.etype == "tangent" else f"EDGE_{e.etype.upper()}"
 
 
-# ------------------------------------------------------------------ 分型面（补集）
+# ------------------------------------------------------------------ 分型面
 class PartingRule(Rule):
     name = "分型面"
 
-    def ok(self, m, t, session) -> bool:
-        return (t.nz >= self.P["min_up_nz"] and not t.outer_wall
-                and not hole_like(m, t, self.params) and t.id not in session.labels)
-
     def normalize(self, m, seed, session):
-        glue = [f for f, lab in session.labels.items() if lab == "胶位面"]
-        if not glue:
-            raise ValueError("请先标注胶位面，分型面按补集生成")
-        start = sorted({n for g in glue for n in m.neighbors(g) if self.ok(m, m.faces[n], session)})
-        if not start:
-            raise ValueError("胶位面周边没有可作为分型面的候选面")
-        # The contact with glue sets the starts. Follow eligible coplanar seams from them.
-        return start, {"session": session, "start_patches": {s.id for n in start for s in m.shells_for(n, COPLANAR)}}
+        from .parting import PartingSearch
+        index = PartingSearch(session)
+        plan = index.search(seed)
+        if not plan["seeds"]:
+            raise ValueError("未找到可靠的分型面种子，请在胶位外侧点选分型面")
+        return index.plan(plan["seeds"])
 
     def step(self, m, frm, to, e, ctx, frm_mode):
-        t = m.faces[to]
-        if not self.ok(m, t, ctx["session"]):
-            return "reject", "STOP"
-        if e.bend_deg > self.P.get("max_bend_deg", 90.0) + 1e-9:
-            return "reject", "BEND_OUT"
-        if ctx["start_patches"].intersection(m.faces[to].shell_ids) and m.same_shell(frm, to, COPLANAR):
-            return "in", "COPLANAR_PARTING"
-        return "in", "COMPLEMENT"
+        if to in ctx.get("runner_side_barriers", {}):
+            return "reject", "PARTING_RUNNER_SIDE_CONFLICT"
+        if to in ctx["parting_shoulders"]:
+            return "reject", "PARTING_SHOULDER"
+        if to in ctx["parting_outer_cuts"]:
+            return "reject", "PARTING_OUTER_TRANSITION"
+        if to in ctx["parting_blocked"]:
+            return "reject", "PARTING_CONVEX_WALL"
+        reason = ctx["parting_roles"].get(to)
+        if reason is None:
+            return "reject", "PARTING_BOUNDARY"
+        # 普通扩散只能通过规划阶段认可的相切边。下凹组单独允许跨凸棱进入。
+        if reason != "PARTING_RECESS" and to not in ctx["parting_smooth"].get(frm, ()):
+            return "reject", "PARTING_BOUNDARY"
+        return "in", reason
 
 
 # ------------------------------------------------------------------ 行位槽
@@ -1812,11 +1965,18 @@ class SlideGrooveRule(Rule):
 
 
 class InsertPocketRule(Rule):
-    """有底镶件位只沿预搜索确认的安装轮廓生长。"""
+    """有底与贯穿式镶件位只沿预搜索确认的安装轮廓生长。"""
     name = "镶件位"
 
     def normalize(self, m, seed, session):
         from .insert_pocket import SeatSearch
+        from .insert_through import available, through_plans
+        for plan in through_plans(m, self.params):
+            if seed in plan["insert_plan"]:
+                ctx = available(plan, session.labels)
+                if ctx is None:
+                    raise ValueError("该贯穿安装位包含已标注的面，请先复核归属")
+                return [seed], ctx
         search = SeatSearch(m, self.params, session.labels)
         if search.flat(seed):
             return [seed], search.build(seed)
@@ -1839,9 +1999,17 @@ class InsertPocketRule(Rule):
                     continue
                 if seed in ctx["insert_plan"]:
                     return [seed], ctx
-        raise ValueError("请点击镶件位的水平或倾斜安装底面")
+        raise ValueError("请点击安装底面、挂台台肩或贯穿安装位侧壁")
 
     def step(self, m, frm, to, e, ctx, frm_mode):
+        owners = ctx.get("seal_owner", {})
+        if frm in owners and owners.get(to) != owners[frm]:
+            return "stop", "INSERT_SEAL_BOUNDARY"
+        if to in owners:
+            groove = ctx["seal_grooves"][owners[to]]
+            if frm != groove["floor"] and owners.get(frm) != owners[to]:
+                return "stop", "INSERT_SEAL_BOUNDARY"
+            return "in", ctx["insert_plan"][to]
         if to in ctx["fixing"]:
             return "stop", "INSERT_FIXING"
         reason = ctx["insert_plan"].get(to)

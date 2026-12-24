@@ -1465,6 +1465,8 @@ def _slide_chamfer(m: Model, fid: int, params: dict) -> bool:
 
 SLIDE_LINK_DEFAULTS = {
     "max_chamfer_width_ratio": 0.15,
+    "round_max_chamfer_width_ratio": 0.18,
+    "round_max_main_face_area_ratio": 0.12,
     "extension_length_ratio": 0.35,
     "extension_width_ratio": 0.08,
     "extension_depth_ratio": 0.08,
@@ -1506,6 +1508,22 @@ def slide_link_config(params: dict) -> dict:
     cfg = dict(SLIDE_LINK_DEFAULTS)
     cfg.update((params.get("features", {}).get("避空面", {}).get("slide_linkage") or {}))
     return cfg
+
+
+def chamfer_width_limit(metric: dict | None, min_scale: float, link: dict) -> float:
+    """圆倒角允许比斜倒角稍宽，仍以槽体最小尺寸为基准。"""
+    ratio = float(link["max_chamfer_width_ratio"])
+    if metric and metric.get("type") == "圆倒角":
+        ratio = max(ratio, float(link.get("round_max_chamfer_width_ratio", ratio)))
+    return min_scale * ratio
+
+
+def chamfer_area_limit(metric: dict | None, cross: float, link: dict) -> float:
+    """圆倒角是曲面过渡，允许略高于普通单面面积上限。"""
+    ratio = float(link["max_main_face_area_ratio"])
+    if metric and metric.get("type") == "圆倒角":
+        ratio = max(ratio, float(link.get("round_max_main_face_area_ratio", ratio)))
+    return cross * ratio
 
 
 def frame_scale(frame: SlideFrame) -> tuple[float, float, float]:
@@ -1572,7 +1590,6 @@ def collect_boundary_chamfers(m: Model, frame: SlideFrame, faces, params: dict,
     included = {int(f) for f in faces if int(f) in m.faces}
     floor = set(frame.floor_faces)
     min_scale, _, cross = frame_scale(frame)
-    max_width = min_scale * float(link["max_chamfer_width_ratio"])
     relaxed_cp = _relaxed_chamfer_cp(params, link)
     boundary = sorted({nb for f in included for nb in m.neighbors(f) if nb not in included})
     reliable, pending, details = set(), set(), {}
@@ -1586,17 +1603,18 @@ def collect_boundary_chamfers(m: Model, frame: SlideFrame, faces, params: dict,
             continue
         if labels and labels.get(fid) is not None:
             continue
-        if face.area > cross * float(link["max_main_face_area_ratio"]):
-            continue
         strict = measure_chamfer_face(m, params, fid, include_outer=False)
-        if strict and strict.get("width") is not None and float(strict["width"]) <= max_width:
+        if (strict and strict.get("width") is not None
+                and float(strict["width"]) <= chamfer_width_limit(strict, min_scale, link)
+                and face.area <= chamfer_area_limit(strict, cross, link)):
             reliable.add(fid)
             details[str(fid)] = _chamfer_detail("reliable", "STRICT_CHAMFER", strict)
             continue
         relaxed = measure_chamfer_face(m, params, fid, cp_override=relaxed_cp,
                                        include_outer=False)
         if (relaxed and relaxed.get("width") is not None
-                and float(relaxed["width"]) <= max_width
+                and float(relaxed["width"]) <= chamfer_width_limit(relaxed, min_scale, link)
+                and face.area <= chamfer_area_limit(relaxed, cross, link)
                 and float(relaxed.get("fit_quality", 0.0)) >= float(link["pending_min_fit_quality"])):
             pending.add(fid)
             details[str(fid)] = _chamfer_detail("pending", "RELAXED_CHAMFER_REVIEW", relaxed)

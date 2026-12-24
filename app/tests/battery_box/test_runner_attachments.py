@@ -5,7 +5,7 @@ import numpy as np
 
 from semiface import load_params
 import semiface.runner_groove as runner_groove
-from semiface.runner_groove import GrooveSection, _bridge_group, _find_attachments
+from semiface.runner_groove import GrooveSection, _bridge_exits, _find_attachments
 
 
 def _face(fid, points):
@@ -104,8 +104,8 @@ def test_bridge_crosses_unfitted_transition_to_next_section(monkeypatch):
         side=np.array([1.0, 0.0, 0.0]), vertical=np.array([0.0, 0.0, 1.0]))
     sections = {1: first, 3: second}
     profiles = {1: first, 2: None, 3: second}
-    result = _bridge_group(model, 1, 2, first, profiles, sections, load_params(),
-                           np.array([0.0, 0.0, 1.0]), {})
+    result, = _bridge_exits(model, 1, 2, first, profiles, sections, load_params(),
+                            np.array([0.0, 0.0, 1.0]), {})
     assert result is not None
     found, found_section, path, group = result
     assert found == 3 and found_section is second

@@ -13,17 +13,37 @@ def load_params(path: str | None = None) -> dict:
         features = params.get("features", {})
         defaults = load_params()["features"]
         features["刻字"] = {**defaults["刻字"], **(features.get("刻字") or {})}
+        features["分型面"] = {**defaults["分型面"], **(features.get("分型面") or {})}
+        side = defaults["分型面"]["runner_side"]
+        custom = features["分型面"]["runner_side"]
+        weights = custom.get("weights", {})
+        # 旧版含胶位加分，整组切到新版量表，避免混入旧的 30 分连续性和 15 分面积。
+        if "glue" in weights and "tangent" not in weights:
+            weights = {}
+        features["分型面"]["runner_side"] = {
+            **side, **custom, "weights": {k: weights.get(k, v) for k, v in side["weights"].items()}}
         runner = features.setdefault("流道", {})
-        runner["fragment_channel"] = {**defaults["流道"]["fragment_channel"],
-                                      **(runner.get("fragment_channel") or {})}
+        for key in ("fragment_channel", "round_flow", "terminal_cap"):
+            runner[key] = {**defaults["流道"][key], **(runner.get(key) or {})}
+        runner["terminal_cap"]["weights"] = {
+            **defaults["流道"]["terminal_cap"]["weights"],
+            **(runner["terminal_cap"].get("weights") or {})}
+        for key in ("flow_junction_reach", "junction_axis_gap_radius_ratio"):
+            runner.setdefault(key, defaults["流道"][key])
         params.setdefault("layer_colors", {}).setdefault("排气口", [255, 128, 0])
         priority = params.setdefault("label_priority", [])
         if "排气口" not in priority:
             priority.insert(priority.index("避空面") if "避空面" in priority else len(priority), "排气口")
         # 外部旧参数文件可能没有局部试扩散和独立配对的参数。
         features["镶件位"] = {**defaults["镶件位"], **(features.get("镶件位") or {})}
-        for name in ("weights", "tiger_weights", "open_seat"):
+        for name in ("weights", "tiger_weights", "open_seat", "through_seat", "retention",
+                     "levels", "side_support", "insertability"):
             features["镶件位"][name] = {**defaults["镶件位"][name], **features["镶件位"][name]}
+        retention = features["镶件位"]["retention"]
+        retention["pusher_weights"] = {**defaults["镶件位"]["retention"]["pusher_weights"],
+                                       **retention["pusher_weights"]}
+        through = features["镶件位"]["through_seat"]
+        through["weights"] = {**defaults["镶件位"]["through_seat"]["weights"], **through["weights"]}
         opening = features["镶件位"]["open_seat"]
         for key in ("slide_weights", "side_weights", "corner_weights"):
             opening[key] = {**defaults["镶件位"]["open_seat"][key], **opening[key]}

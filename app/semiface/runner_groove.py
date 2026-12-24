@@ -313,12 +313,13 @@ def _cylinder_section(model, fid, pull, params, strict=True):
 
 def _cut_points(tris, axis, station):
     """Intersect the mesh with a plane normal to the length of the groove."""
-    following = tris[:, [1, 2, 0]]
     distance = tris @ axis - station
+    if not distance.size or distance.min() >= 0 or distance.max() < 0:
+        return np.empty((0, 3))
     other = distance[:, [1, 2, 0]]
     i, j = np.nonzero((distance < 0) != (other < 0))
     fraction = distance[i, j] / (distance[i, j] - other[i, j])
-    points = tris[i, j] + fraction[:, None] * (following[i, j] - tris[i, j])
+    points = tris[i, j] + fraction[:, None] * (tris[i, (j + 1) % 3] - tris[i, j])
     return np.unique(np.round(points, 7), axis=0)
 
 
@@ -468,10 +469,12 @@ def _curved_section(model, face, pull, params, strict):
             continue
         radii = np.asarray([section.radius for section in sections])
         radius = float(np.median(radii))
-        if np.max(abs(radii - radius)) > params["features"]["孔"]["radius_tol"]:
+        if not all(_flow_aligned(a, b, pull, rp, fit_tol)
+                   for a, b in zip(sections, sections[1:])):
             continue
         axes = np.asarray([section.axis for section in sections])
-        if np.all(abs(axes @ axes[0]) >= tangent_cos):
+        if (np.all(abs(axes @ axes[0]) >= tangent_cos)
+                and np.max(abs(radii - radius)) <= params["features"]["孔"]["radius_tol"]):
             continue
         steps = np.diff([section.origin for section in sections], axis=0)
         forward = np.sum(steps * (axes[:-1] + axes[1:]), axis=1)
@@ -514,29 +517,350 @@ def _section_seam(model, a, b, section, angle, tolerance):
     return False
 
 
-def _branch_seam(model, a, b, first, second, angle, tolerance, radius_ratio):
-    if not (first.sampled or second.sampled) or abs(float(first.axis @ second.axis)) >= math.cos(angle):
+def _floor(section, pull):
+    return section.origin - section.radius * _section_frame(section, pull)[1]
+
+
+def _round_stations(face, section, pull, params):
+    """Use moving cuts on bends and diameter-spaced cuts on straight runs."""
+    if section.local_sections:
+        return section.local_sections
+    if not len(face.tris):
+        return ()
+    rp = params["features"]["流道"]
+    cfg = rp["fragment_channel"]
+    lo, hi = section.span
+    side, vertical = _section_frame(section, pull)
+    spacing = 2 * section.radius * cfg["flow_step_ratio"]
+    count = min(cfg["flow_max_stations"], max(3, math.ceil((hi-lo) / spacing)))
+    axis = section.axis
+    cuts = []
+    for index in range(count):
+        at = float(section.origin @ axis) + lo + (hi-lo) * (index + 0.5) / count
+        profile = _fit_profile(_cut_points(face.tris, axis, at), side, vertical,
+                               rp, params["geometry"])
+        if profile is None:
+            continue
+        center, radius, wrap, _ = profile
+        origin = at * axis + center[0] * side + center[1] * vertical
+        offset = float((origin - section.origin) @ axis)
+        cuts.append(replace(section, radius=radius, wrap=wrap, origin=origin,
+                            span=(lo-offset, hi-offset)))
+    return tuple(cuts)
+
+
+def _flow_aligned(a, b, pull, rp, tol):
+    """Compare the next floor with a 3D prediction along the two local tangents."""
+    radius = min(a.radius, b.radius)
+    cfg = rp["round_flow"]
+    if abs(a.radius - b.radius) > cfg["radius_change"] * radius + tol:
         return False
-    along, _, _, _ = np.linalg.lstsq(
-        np.column_stack((first.axis, -second.axis)), second.origin - first.origin, rcond=None)
-    points = [section.origin + t * section.axis for section, t in zip((first, second), along)]
-    gap = min(first.radius, second.radius) * radius_ratio + tolerance
-    if float(np.linalg.norm(points[0] - points[1])) > gap:
+    dot = float(a.axis @ b.axis)
+    if abs(dot) < rp["fragment_channel"]["flow_turn_cos"]:
         return False
-    if not all(section.span[0] - section.radius <= t <= section.span[1] + section.radius
-               for section, t in zip((first, second), along)):
+    tangent = _unit(a.axis + (b.axis if dot >= 0 else -b.axis))
+    delta = b.origin - a.origin
+    expected = tangent * float(delta @ tangent)
+    limit = cfg["drift_ratio"] * radius + tol
+    if np.linalg.norm(delta - expected) > limit:
         return False
-    if not any(min(abs(t - end) for end in section.span) <= section.radius
-               for section, t in zip((first, second), along)):
-        return False
-    junction = (points[0] + points[1]) / 2
-    for edge_id in model.edge(a, b).edge_ids:
-        edge = model.topology_edges[edge_id]
-        if edge.etype == "tangent" and len(edge.endpoints) == 2:
-            midpoint = np.mean(edge.endpoints, axis=0)
-            if float(np.linalg.norm(midpoint - junction)) <= max(first.radius, second.radius) + gap:
-                return True
-    return False
+    # Compare the height residual, including the local change of the trough normal.
+    floor_step = _floor(b, pull) - _floor(a, pull)
+    return abs(float((floor_step - expected) @ pull)) <= limit
+
+
+class RoundFlow:
+    """Per-growth observations. A failed outlet never blocks a different route to the face."""
+
+    def __init__(self, params):
+        self.params = params
+        self.rp = params["features"]["流道"]
+        self.pull = _unit(np.asarray(params["pull_direction"], dtype=float))
+        self.tol = params["geometry"]["mesh_deflection"] + params["geometry"]["shell_distance_tol"]
+        self.profiles = {}
+        self.ports = {}
+        self.tracks = {}
+        self.links = {}
+        self.rejected = set()
+        self.torus_scores = {}
+        self.torus_pending = {}
+
+    def torus_branch(self, model, a, b, labels, find_port):
+        """Score a convex intersection of two trimmed, concave toroidal grooves."""
+        pair = tuple(sorted((a.id, b.id)))
+        if pair in self.torus_scores:
+            return self.links[pair] == "branch"
+        cfg = self.rp["round_flow"]
+        record = self.torus_scores[pair] = {"from": a.id, "to": b.id, "score": 0}
+
+        def finish(reason):
+            record["reason"] = reason
+            accepted = reason == "branch"
+            self.links[pair] = "branch" if accepted else "stop"
+            if not accepted:
+                self.rejected.add(b.id)
+            return accepted
+
+        edge = model.edge(a.id, b.id)
+        seams = [model.topology_edges[i] for i in edge.edge_ids
+                 if i in model.topology_edges and len(model.topology_edges[i].endpoints) == 2]
+        if not seams or any(not f.radius or not f.major_radius or f.axis_dir is None
+                            or f.axis_loc is None for f in (a, b)):
+            return finish("missing_geometry")
+        point = np.mean(max(seams, key=lambda e: e.length).endpoints, axis=0)
+        # Project onto the major circles. The revolution axes are not flow directions.
+        sections = []
+        for f in (a, b):
+            delta = point - f.axis_loc
+            radial = delta - (delta @ f.axis_dir) * f.axis_dir
+            if np.linalg.norm(radial) <= self.tol:
+                return finish("ambiguous_axis")
+            radial = _unit(radial)
+            origin = f.axis_loc + f.major_radius * radial
+            axis = np.cross(radial, f.axis_dir)
+            sections.append(_groove_section(f, f.radius, axis, 0., origin))
+        x, y = sections
+        radius, large = sorted((a.radius, b.radius))
+        ratio = radius / large
+        if ratio < cfg["branch_min_ratio"]:
+            return finish("radius_change")
+        gap_ratio = self.rp["junction_axis_gap_radius_ratio"]
+        joint = _axis_junction(x, y, math.radians(cfg["junction_min_deg"]), self.tol, gap_ratio)
+        reach = self.rp["flow_junction_reach"] * large + self.tol
+        if joint is None or np.linalg.norm(joint - point) > reach:
+            return finish("no_local_crossing")
+        for cut in sections:
+            pos = float((joint - cut.origin) @ cut.axis)
+            if not cut.span[0] - reach <= pos <= cut.span[1] + reach:
+                return finish("outside_channel")
+
+        # Compare both predicted floors at the junction, not at different stations.
+        floors = []
+        for cut in sections:
+            along = float((joint - cut.origin) @ cut.axis)
+            floors.append(_floor(cut, self.pull) + along * cut.axis)
+        floor_delta = abs(float((floors[0] - floors[1]) @ self.pull))
+        floor_limit = cfg["drift_ratio"] * radius + self.tol
+        ports = [find_port(model, u, v, labels) for u, v in ((a, b), (b, a))]
+        outlet = ports[1] is not None and set(ports[0] or ()).isdisjoint(ports[1])
+        normal = np.cross(x.axis, y.axis)
+        gap = abs(float((x.origin - y.origin) @ _unit(normal)))
+        # Both surfaces already passed the concave torus and local crossing checks.
+        weights = cfg["torus_score_weights"]
+        score = (weights["groove"] + weights["radius"] * ratio
+                 + weights["crossing"] * max(0., 1. - gap / (gap_ratio * radius + self.tol))
+                 + weights["floor"] * max(0., 1. - floor_delta / floor_limit)
+                 + weights["port"] * int(outlet))
+        glue = any(labels.get(n) == "胶位面" for i in pair for n in model.neighbors(i))
+        if glue:
+            score -= cfg["torus_glue_penalty"]
+        record.update(score=round(float(score), 2), ports=ports, glue_contact=glue,
+                      floor_delta=round(floor_delta, 4))
+        if outlet and score >= cfg["torus_min_score"]:
+            return finish("branch")
+        if glue:
+            return finish("possible_gate")
+        # A clipped terminus can earn the missing points from other arms after BFS.
+        if (floor_delta <= floor_limit and score + weights["support"] >= cfg["torus_min_score"]):
+            self.torus_pending[pair] = (joint, radius, score)
+            return finish("pending_support")
+        return finish("weak_crossing")
+
+    def complete_torus(self, model, result, labels, lettering):
+        """Resolve short terminal patches once, using only the original BFS as support."""
+        cfg = self.rp["round_flow"]
+        main = set(result.faces())
+        contacts = {}
+        for pair in self.torus_pending:
+            row = self.torus_scores[pair]
+            if row["to"] in main:
+                row["reason"] = "already_connected"
+            elif row["from"] in main:
+                contacts.setdefault(row["to"], []).append(pair)
+                row["reason"] = "insufficient_support"
+
+        blocked = set(result.mode) | labels.keys() | lettering | (self.rejected - contacts.keys())
+        accepted = {}
+        for root in sorted(contacts):
+            if root in blocked:
+                continue
+            joint, radius, _ = self.torus_pending[contacts[root][0]]
+            reach = cfg["torus_patch_reach"] * radius + self.tol
+            base = model.faces[root]
+            # All pieces must fit the same junction, even across many tangent seams.
+            parents = {root: self.torus_scores[contacts[root][0]]["from"]}
+            queue = deque([root])
+            stop = None
+            while queue:
+                fid = queue.popleft()
+                face = model.faces[fid]
+                points = _points(face)
+                if not len(points) or np.max(np.linalg.norm(points - joint, axis=1)) > reach:
+                    stop = "outside_junction"
+                    break
+                if any(labels.get(n) == "胶位面" for n in model.neighbors(fid)):
+                    stop = "possible_gate"
+                    break
+                for n in model.neighbors(fid):
+                    if n in blocked or n in parents or model.edge(fid, n).etype != "tangent":
+                        continue
+                    other = model.faces[n]
+                    if (other.stype != "torus" or not other.concave or not other.radius
+                            or other.outer_wall or other.facing_down
+                            or abs(other.radius - base.radius) > self.params["features"]["孔"]["radius_tol"]):
+                        continue
+                    parents[n] = fid
+                    queue.append(n)
+                if len(parents) > self.rp["junction_group_max_faces"]:
+                    stop = "oversized_patch"
+                    break
+            if stop:
+                for pair in contacts[root]:
+                    self.torus_scores[pair]["reason"] = stop
+                continue
+            pairs = [pair for i in parents for pair in contacts.get(i, ())]
+            support = sorted({self.torus_scores[p]["from"] for p in pairs})
+            if len(support) < cfg["torus_patch_support"]:
+                continue
+            for pair in pairs:
+                score = self.torus_pending[pair][2] + cfg["torus_score_weights"]["support"]
+                self.torus_scores[pair].update(reason="terminal_patch", support=support,
+                                               score=round(float(score), 2))
+                self.links[pair] = "patch"
+            accepted.update(parents)
+            blocked.update(parents)
+
+        if not accepted:
+            return
+        # Commit after traversal. These faces do not enter the main or low-level seed queues.
+        self.rejected.difference_update(accepted)
+        result.trace = [row for row in result.trace if row["face"] not in accepted]
+        for fid, parent in accepted.items():
+            result.mode[fid] = "in"
+            result.reason[fid] = "ROUND_FLOW_TORUS_PATCH"
+            edge = model.edge(parent, fid)
+            result.trace.append({"face": fid, "from": parent, "action": "accept", "mode": "in",
+                                 "reason": result.reason[fid], "edge": str(edge),
+                                 "edge_ids": list(edge.edge_ids)})
+        result.trace.sort(key=lambda row: (row["face"], row["action"]))
+
+    def observe(self, model, face):
+        if face.id not in self.profiles:
+            if (face.stype == "cylinder" and face.concave and face.axis_dir is not None
+                    and abs(float(face.axis_dir @ self.pull)) <= self.rp["round_flow"]["max_slope_nz"]
+                    and face.radius and face.wrap_deg and len(face.tris)):
+                section = _groove_section(face, face.radius, face.axis_dir,
+                                           math.radians(face.wrap_deg), face.axis_loc)
+            else:
+                section = _section(model, face.id, self.pull, self.params)
+            self.profiles[face.id] = section
+            if section:
+                self.track(face, section)
+        return self.profiles[face.id]
+
+    def track(self, face, section):
+        if face.id not in self.tracks:
+            self.tracks[face.id] = _round_stations(face, section, self.pull, self.params)
+        return self.tracks[face.id]
+
+    def spline_ports(self, model, face):
+        """Short trimmed turn with one tangent inlet and an intersecting outlet."""
+        if face.id in self.ports:
+            return self.ports[face.id]
+        ports = self.ports[face.id] = set()
+        cfg = self.rp["round_flow"]
+        neighbors = [model.faces[n] for n in model.neighbors(face.id)]
+        cylinders = [c for c in neighbors if c.stype == "cylinder" and c.concave
+                     and not (c.outer_wall or c.facing_down) and c.axis_dir is not None
+                     and abs(float(c.axis_dir @ self.pull)) <= self.rp["axis_horizontal_max_nz"]
+                     and self.rp["wrap_range_deg"][0] <= (c.wrap_deg or 0) <= self.rp["wrap_range_deg"][1]
+                     and self.rp["radius_range"][0] <= c.radius <= self.rp["radius_range"][1]]
+        if len(cylinders) < 2 or face.outer_wall or face.facing_down:
+            return ports
+        patch = seed_section(model, face.id, self.params)
+        if not patch or math.degrees(patch.wrap) < self.rp["wrap_range_deg"][0]:
+            return ports
+        sections = {}
+        for c in cylinders:
+            if (abs(c.radius - patch.radius) > self.tol
+                    or model.edge(face.id, c.id).length < c.radius * cfg["branch_min_edge"]):
+                continue
+            sec = self.observe(model, c)
+            if sec and len(self.tracks[c.id]) >= 2:
+                sections[c.id] = sec
+        for inlet, x in sections.items():
+            if model.edge(inlet, face.id).etype != "tangent":
+                continue
+            # Validate the short piece against the inlet before extending its axial span.
+            if self.link(model, inlet, face.id, x, patch) != "advance":
+                continue
+            for outlet, y in sections.items():
+                if inlet == outlet:
+                    continue
+                joint = _axis_junction(x, y, math.radians(cfg["junction_min_deg"]), self.tol,
+                                       self.rp["junction_axis_gap_radius_ratio"])
+                if joint is None:
+                    continue
+                reach = self.rp["flow_junction_reach"] * patch.radius + self.tol
+                along = float((joint - y.origin) @ y.axis)
+                if (min(abs(along - end) for end in y.span) <= reach
+                        and np.linalg.norm(face.centroid - joint) <= reach + patch.radius
+                        and np.min(np.linalg.norm(_points(face) - joint, axis=1)) <= reach):
+                    ports.update((inlet, outlet))
+                    self.links[tuple(sorted((face.id, outlet)))] = "branch"
+        return ports
+
+    def link(self, model, a, b, first, second):
+        """Return None for insufficient cuts, stop for conflicting evidence."""
+        pair = tuple(sorted((a, b)))
+        if pair in self.links:
+            return self.links[pair]
+        left = self.track(model.faces[a], first)
+        right = self.track(model.faces[b], second)
+        if len(left) < 2 or len(right) < 2:
+            return None
+        seam = [model.topology_edges[i] for i in model.edge(a, b).edge_ids
+                if i in model.topology_edges and len(model.topology_edges[i].endpoints) == 2]
+        if not seam:
+            return None
+        point = np.mean(max(seam, key=lambda edge: edge.length).endpoints, axis=0)
+        def nearest(track):
+            return min(track, key=lambda v: np.linalg.norm(v.origin - point))
+        x, y = nearest(left), nearest(right)
+        radius = min(x.radius, y.radius)
+        cfg = self.rp["round_flow"]
+        action = "stop"
+        # 放宽变径仅限两侧都有完整截面、共边足够长且中心线实际交汇的分叉。
+        same_size = abs(x.radius - y.radius) <= cfg["radius_change"] * radius + self.tol
+        branch_size = (radius >= cfg["branch_min_ratio"] * max(x.radius, y.radius)
+                       and model.edge(a, b).length >= cfg["branch_min_edge"] * radius
+                       and min(x.wrap, y.wrap) >= math.radians(self.rp["wrap_range_deg"][0]))
+        if same_size or branch_size:
+            reach = self.rp["flow_junction_reach"] * max(x.radius, y.radius) + self.tol
+            # A cropped T can interrupt the intermediate cuts. Its two local axes must
+            # actually meet near this common edge, within both measured axial spans.
+            angle = math.radians(cfg["junction_min_deg"])
+            joint = _axis_junction(x, y, angle, self.tol, self.rp["junction_axis_gap_radius_ratio"])
+            if joint is not None and np.linalg.norm(point - joint) <= reach:
+                t = [float((joint - v.origin) @ v.axis) for v in (x, y)]
+                if (all(v.span[0] - reach <= d <= v.span[1] + reach for v, d in zip((x,y), t))
+                        and any(min(abs(d-end) for end in v.span) <= reach for v,d in zip((x,y), t))):
+                    action = "branch"
+            if same_size and action == "stop" and _flow_aligned(x, y, self.pull, self.rp, self.tol):
+                action = "advance"
+        self.links[pair] = action
+        if action == "stop":
+            self.rejected.add(b)
+        return action
+
+    def stats(self, faces):
+        tracks = [track for i, track in self.tracks.items() if i in faces]
+        links = [kind for (a,b), kind in self.links.items()
+                 if a in faces and b in faces and kind != "stop"]
+        return {"verified_sections": sum(map(len, tracks)),
+                "flow_steps": sum(max(0, len(t)-1) for t in tracks) + len(links),
+                "flow_junctions": links.count("branch"),
+                **({"torus_branches": list(self.torus_scores.values())} if self.torus_scores else {})}
 
 
 def _face_span(face, section):
@@ -837,7 +1161,27 @@ def _seam_evidence(model, current, candidate, params, pull, radius, groove_axis,
     return True
 
 
-def _bridge_group(model, current, first, groove, profiles, sections, params, pull, labels):
+def _branch_exit(model, first, incoming, bridge, angle, tolerance, params):
+    """接头须靠近两轴的实际交点，出口必须有向前延伸的、独立测得的槽截面。"""
+    target, section, path, _ = bridge
+    outgoing = _section_at_seam(model, path[-1], target, section)
+    rp = params["features"]["流道"]
+    joint = _axis_junction(incoming, outgoing, angle, tolerance,
+                           rp["junction_bridge_axis_gap_radius_ratio"])
+    if joint is None:
+        return False
+    reach = max(incoming.radius, outgoing.radius) * rp["flow_junction_reach"] + tolerance
+    if np.linalg.norm(model.faces[first].centroid - joint) > reach:
+        return False
+    # 主槽两端的弯头、收缩出口沿原端部规则处理，只在主槽内部优先转入支路。
+    t = float((joint - incoming.origin) @ incoming.axis)
+    if not incoming.span[0] + tolerance < t < incoming.span[1] - tolerance:
+        return False
+    end = float((joint - outgoing.origin) @ outgoing.axis)
+    return min(abs(t - end) for t in outgoing.span) <= reach
+
+
+def _bridge_exits(model, current, first, groove, profiles, sections, params, pull, labels):
     """Cross unfitted tangent faces and find the next independently fitted segment."""
     rp, gp = params["features"]["流道"], params["geometry"]
     angle = math.radians(gp["tangent_tol_deg"])
@@ -848,6 +1192,7 @@ def _bridge_group(model, current, first, groove, profiles, sections, params, pul
     max_faces = int(rp.get("junction_group_max_faces", 8))
     max_path = float(rp.get("junction_max_path_radius", 15.0)) * groove.radius
 
+    found = set()
     group = {first}
     parent = {first: current}
     edge_ok = {(current, first): _seam_evidence(
@@ -857,7 +1202,7 @@ def _bridge_group(model, current, first, groove, profiles, sections, params, pul
     while pending:
         cur = pending.popleft()
         for neighbor in model.neighbors(cur):
-            if neighbor == current or neighbor in group or neighbor in labels:
+            if neighbor == current or neighbor in group or neighbor in labels or neighbor in found:
                 continue
             edge = model.edge(cur, neighbor)
             if edge.etype != "tangent":
@@ -888,7 +1233,8 @@ def _bridge_group(model, current, first, groove, profiles, sections, params, pul
                     path_area = sum(model.faces[f].area for f in path)
                     small_path = path_area <= 0.25 * model.faces[neighbor].area
                     if sum(checks) >= max(1, len(checks) - 1) or small_path:
-                        return neighbor, fitted, path, group
+                        found.add(neighbor)
+                        yield neighbor, fitted, path, group
                 continue
             face = model.faces[neighbor]
             if face.outer_wall or face.stype not in ("bspline", "sphere"):
@@ -901,7 +1247,6 @@ def _bridge_group(model, current, first, groove, profiles, sections, params, pul
             edge_ok[(cur, neighbor)] = seam_ok
             distance[neighbor] = distance[cur] + step
             pending.append(neighbor)
-    return None
 
 
 def _fits_round_head(face, radius, tolerance):
@@ -1024,6 +1369,11 @@ def _find_round_ends(model, members, sections, params, pull, labels):
                     path.append(node)
                     node = parent[node]
                 path.reverse()
+                # An intervening fan wider than the groove is an outlet, not a cap.
+                diameter = 2 * section.radius
+                if any(np.linalg.norm(model.faces[j].bbox_max - model.faces[j].bbox_min)
+                       > diameter * rp["flow_junction_reach"] for j in path[:-1]):
+                    continue
                 if _narrows_to_end(model, parent[leaf], leaf, params, pull, section.radius):
                     out.append((path, main))
     return out
@@ -1146,7 +1496,8 @@ def recover_groove(model, seed, params, labels, relaxed_seed=False):
     angle = math.radians(gp["tangent_tol_deg"])
     tolerance = gp["shell_distance_tol"]
     radius_tol = params["features"]["孔"]["radius_tol"]
-    radius_ratio = params["features"]["流道"]["junction_axis_gap_radius_ratio"]
+    flow = RoundFlow(params)
+    flow.track(model.faces[seed], first)
     sections = {seed: first}
     profiles = {seed: first}
     references = {seed: seed}
@@ -1155,7 +1506,54 @@ def recover_groove(model, seed, params, labels, relaxed_seed=False):
     extra_links: set[tuple[int, int]] = set()
     parent = {seed: None}
     pending = deque([seed])
-    while pending:
+    exits = deque()
+    rp = params["features"]["流道"]
+    # A steep section may extend an observed track, but cannot start one on its own.
+    follow = {**rp, "axis_horizontal_max_nz": rp["round_flow"]["max_slope_nz"]}
+    continuation_params = {**params, "features": {**params["features"], "流道": follow}}
+
+    def accept(target, fitted, previous, reference, branch=False):
+        parent[target] = previous
+        references[target] = reference
+        sections[target] = fitted
+        flow.track(model.faces[target], fitted)
+        if branch:
+            branch_links.update(((previous, target), (target, previous)))
+        pending.append(target)
+
+    def connect(upstream, connector, local, deferred):
+        # Enumerate every outlet on the same group. Never use an inherited strip
+        # as independent evidence for a second exit or reparent a visited section.
+        for bridge in _bridge_exits(model, upstream, connector, local, profiles,
+                                    sections, params, pull, labels):
+            target, fitted, path, _ = bridge
+            if (target in parent and deferred) or any(i in sections for i in path[1:]):
+                continue
+            if deferred and not _branch_exit(model, connector, local, bridge, angle, tolerance, params):
+                continue
+            same = (not deferred and not local.local_sections and not fitted.local_sections
+                    and abs(float(fitted.axis @ local.axis)) >= math.cos(angle)
+                    and abs(fitted.wrap - local.wrap) <= angle)
+            previous = upstream
+            for fid in path:
+                parent.setdefault(fid, previous)
+                references.setdefault(fid, references[upstream])
+                extra_links.update(((previous, fid), (fid, previous)))
+                if not same and fid not in sections:
+                    transition_faces.add(fid)
+                previous = fid
+            if target in parent:
+                extra_links.update(((previous, target), (target, previous)))
+            else:
+                accept(target, fitted, previous, references[upstream] if same else target, not same)
+
+    while pending or exits:
+        if not pending:
+            upstream, connector, local = exits.popleft()
+            if any(j not in parent and j not in labels and model.edge(connector, j).etype == "tangent"
+                   for j in model.neighbors(connector)):
+                connect(upstream, connector, local, True)
+            continue
         current = pending.popleft()
         reference = references[current]
         groove = sections[reference]
@@ -1166,92 +1564,55 @@ def recover_groove(model, seed, params, labels, relaxed_seed=False):
                     or model.edge(current, neighbor).etype != "tangent"):
                 continue
             if neighbor not in profiles:
-                profiles[neighbor] = _section(model, neighbor, pull, params)
+                profiles[neighbor] = _section(model, neighbor, pull, continuation_params)
             fitted = profiles[neighbor]
-            if fitted is not None and abs(fitted.radius - groove.radius) > radius_tol:
-                continue
-            local = _section_at_seam(model, current, neighbor, sections.get(current, groove))
+            local = _section_at_seam(model, current, neighbor, sections[current])
             if fitted is not None:
-                local_ok = (abs(fitted.radius - local.radius) <= radius_tol
-                            and abs(fitted.wrap - local.wrap) <= angle
-                            and abs(float(fitted.axis @ local.axis)) >= math.cos(angle))
-                if local_ok:
-                    references[neighbor] = neighbor
-                    sections[neighbor] = fitted
-                    parent[neighbor] = current
-                    pending.append(neighbor)
-                    continue
-                if groove.local_sections or fitted.local_sections:
+                incoming = sections[current]
+                if profiles.get(current) is None:
+                    # A strip may have no lips of its own. Re-cut it in the local
+                    # frame of the next measured outlet, not the distant seed.
                     adjacent = _section_at_seam(model, current, neighbor, fitted)
-                    other_axis = adjacent.axis if float(local.axis @ adjacent.axis) >= 0 else -adjacent.axis
-                    axis = _unit(local.axis + other_axis)
-                    if _seam_evidence(model, current, neighbor, params, pull, groove.radius, axis,
+                    incoming = _groove_section(model.faces[current], adjacent.radius,
+                                               adjacent.axis, adjacent.wrap, adjacent.origin)
+                decision = flow.link(model, current, neighbor, incoming, fitted)
+                if decision == "stop":
+                    continue
+                if decision:
+                    accept(neighbor, fitted, current, neighbor, decision == "branch")
+                    continue
+                # Partial cuts on very short pieces need the original seam evidence.
+                adjacent = _section_at_seam(model, current, neighbor, fitted)
+                if (abs(adjacent.radius - local.radius) > radius_tol
+                        or abs(float(adjacent.axis @ pull)) > rp["axis_horizontal_max_nz"]):
+                    continue
+                dot = float(local.axis @ adjacent.axis)
+                if abs(adjacent.wrap - local.wrap) <= angle and abs(dot) >= math.cos(angle):
+                    accept(neighbor, fitted, current, neighbor)
+                    continue
+                if sections[current].local_sections or fitted.local_sections:
+                    axis = _unit(local.axis + (adjacent.axis if dot >= 0 else -adjacent.axis))
+                    if _seam_evidence(model, current, neighbor, params, pull, local.radius, axis,
                                       use_groove_axis=True):
-                        references[neighbor] = neighbor
-                        sections[neighbor] = fitted
-                        parent[neighbor] = current
-                        pending.append(neighbor)
+                        accept(neighbor, fitted, current, neighbor)
                         continue
-            compatible = (face.stype == "bspline" if fitted is None else
-                          abs(fitted.wrap - groove.wrap) <= angle
-                          and abs(float(fitted.axis @ groove.axis)) >= math.cos(angle))
-            if fitted is not None and compatible:
-                references[neighbor] = reference
-                sections[neighbor] = fitted
-                parent[neighbor] = current
-                pending.append(neighbor)
+                if profiles.get(current) is None and _low_transition_continuation(
+                        model, current, neighbor, local, model.edge(current, neighbor), params):
+                    accept(neighbor, fitted, current, neighbor)
                 continue
-            if fitted is not None and current in sections and _branch_seam(
-                    model, current, neighbor, sections[current], fitted, angle, tolerance, radius_ratio):
-                references[neighbor] = neighbor
-                sections[neighbor] = fitted
-                parent[neighbor] = current
-                branch_links.update(((current, neighbor), (neighbor, current)))
-                pending.append(neighbor)
-                continue
-            if not relaxed_seed and _low_transition_continuation(
-                    model, current, neighbor, local, model.edge(current, neighbor), params):
+            continuation = (not relaxed_seed and _low_transition_continuation(
+                model, current, neighbor, local, model.edge(current, neighbor), params)
+                or _narrow_continuation(model, current, neighbor, local,
+                                        model.edge(current, neighbor), params, pull))
+            if continuation:
+                if profiles.get(current) is not None:
+                    exits.append((current, neighbor, local))
                 references[neighbor] = reference
                 sections[neighbor] = groove
                 parent[neighbor] = current
                 pending.append(neighbor)
                 continue
-            if _narrow_continuation(model, current, neighbor, local,
-                                    model.edge(current, neighbor), params, pull):
-                references[neighbor] = reference
-                sections[neighbor] = groove
-                parent[neighbor] = current
-                pending.append(neighbor)
-                continue
-
-            bridge = _bridge_group(model, current, neighbor, local, profiles,
-                                   sections, params, pull, labels)
-            if bridge is None:
-                continue
-            target, target_section, path, _group = bridge
-            same_segment = (not groove.local_sections and not target_section.local_sections
-                            and abs(float(target_section.axis @ groove.axis)) >= math.cos(angle)
-                            and abs(target_section.wrap - groove.wrap) <= angle)
-            previous = current
-            for fid in path:
-                if fid not in parent:
-                    parent[fid] = previous
-                references[fid] = reference
-                extra_links.update(((previous, fid), (fid, previous)))
-                if not same_segment:
-                    transition_faces.add(fid)
-                previous = fid
-            if target in sections:
-                extra_links.update(((previous, target), (target, previous)))
-            else:
-                sections[target] = target_section
-                references[target] = reference if same_segment else target
-                if target not in parent:
-                    parent[target] = previous
-                pending.append(target)
-            extra_links.update(((previous, target), (target, previous)))
-            if not same_segment:
-                branch_links.add((previous, target))
+            connect(current, neighbor, local, False)
 
     # Unfitted transition faces only belong to a groove when they lead to another section.
     links = set(extra_links)
@@ -1271,6 +1632,8 @@ def recover_groove(model, seed, params, labels, relaxed_seed=False):
         if ref is None or ref not in sections:
             continue
         segments.setdefault(ref, {"axis": sections[ref].axis, "faces": set()})["faces"].add(fid)
+    stops = flow.rejected - members
+    labels = {**labels, **dict.fromkeys(stops, "FLOW_STOP")}
     attached = _find_attachments(model, members, sections, params, pull, labels)
     for path, main in _find_round_ends(model, members, sections, params, pull, labels):
         if attached.get(path[-1], {}).get("role") == "end_cap":
@@ -1284,7 +1647,27 @@ def recover_groove(model, seed, params, labels, relaxed_seed=False):
         attached[fid] = {"role": "junction_transition", "from": parent.get(fid)}
     attached.update(_find_transition_wall_faces(
         model, members, attached, sections, params, pull, labels))
+    # Trimmed caps sometimes end in a tiny planar chord. Only attach the last
+    # two-edge patch, never walk across the concave seam onto the land.
+    caps = {i: first.radius for i, item in attached.items() if item["role"] == "end_cap"}
+    for fid, section in sections.items():
+        if (profiles.get(fid) is None and model.faces[fid].stype in ("bspline", "sphere")
+                and _fits_round_head(model.faces[fid], section.radius, flow.tol)):
+            caps[fid] = section.radius
+    for cap, radius in caps.items():
+        for fid in model.neighbors(cap):
+            face = model.faces[fid]
+            if (fid in members or fid in attached or fid in labels or face.outer_wall
+                    or face.stype != "plane" or model.edge(cap, fid).etype not in ("tangent", "concave")):
+                continue
+            others = set(model.neighbors(fid)) - {cap}
+            if len(others) != 1 or model.edge(fid, next(iter(others))).etype != "concave":
+                continue
+            limit = 2 * radius * rp["fragment_channel"]["sliver_width_ratio"]
+            if np.linalg.norm(face.bbox_max - face.bbox_min) <= limit:
+                attached[fid] = {"role": "end_sliver", "from": cap}
     return {"radius": first.radius, "seed_only": not links, "relaxed_seed": relaxed_seed,
+            "round_flow": flow,
             "open_shell_groove": {
         "axis": first.axis, "faces": members, "section_faces": set(sections),
         "links": links, "branch_links": branch_links,

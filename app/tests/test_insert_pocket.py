@@ -110,11 +110,20 @@ def test_horizontal_openings_are_evidence_without_inventing_hole_faces():
     ctx = search.build(490)
     a = describe(m, ctx, ctx["insert_plan"], p)
     assert a["fixing_groups"]["401"] == [401, 642]
-    assert {tuple(e["rim_faces"]) for e in a["opening_evidence"] if e["kind"] == "step"} == {
-        (254, 689), (323, 563)}
+    assert a["seat_type"] == "单侧开放式" and a["seat_supported"]
+    assert a["confidence"] == "high" and a["insert_score"] >= p["features"]["镶件位"]["auto_score"]
+    assert a["seal_count"] == 2 and len(a["seal_faces"]) == 10
+    assert {round(g["width"], 2) for g in a["seal_grooves"]} == {3.2}
+    assert {round(g["depth"], 2) for g in a["seal_grooves"]} == {1.8}
+    assert {round(g["hole_diameter"], 1) for g in a["seal_grooves"]} == {8.0}
+    assert not any(e["kind"] == "step" for e in a["opening_evidence"])
     assert not {254, 323, 563, 689}.intersection(a["fixing_faces"])
     assert not {401, 642}.intersection(ctx["insert_plan"])
-    assert a["confidence"] == "review"
+    assert a["support_wall_count"] >= p["features"]["镶件位"]["side_support"]["min_effective_walls"]
+    assert a["support_direction_dispersion"] >= p["features"]["镶件位"]["side_support"]["min_direction_dispersion"]
+    assert a["insertion_feasible"] and a["insertion_score"] == 1.0
+    auto = find_insert_seeds(m, None, p)
+    assert 490 in {x["face"] for x in [auto["reference"], *auto["candidates"]]}
     assert not SeatSearch(m, p, {296: "分型面"}).has_fixing(359)
 
 

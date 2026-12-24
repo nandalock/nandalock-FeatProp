@@ -67,6 +67,12 @@ class SeedSearchReq(BaseModel):
     include_labeled: bool = False
 
 
+class PartingExpandReq(BaseModel):
+    seeds: list[int]
+    removed_seeds: list[int] = []
+    manual_seeds: list[int] = []
+
+
 class ClearanceSeedsReq(BaseModel):
     seed_face: int | None = None
 
@@ -180,6 +186,16 @@ def tiger_seeds(mid: str, req: SeedSearchReq):
 def insert_seeds(mid: str, req: SeedSearchReq):
     s = _s(mid)
     return _call(find_insert_seeds, s.m, req.seed_face, s.params, s.labels)
+
+
+@app.post("/models/{mid}/parting/seeds")
+def parting_seeds(mid: str, req: SeedSearchReq):
+    return _call(_s(mid).find_parting_seeds, req.seed_face)
+
+
+@app.post("/models/{mid}/parting/expand")
+def parting_expand(mid: str, req: PartingExpandReq):
+    return _call(_s(mid).grow_parting, req.seeds, req.removed_seeds, req.manual_seeds)
 
 
 @app.get("/models/{mid}/clearance/status")
@@ -452,7 +468,7 @@ def similar_confirm(mid: str, req: ExcludeReq):
 
 @app.post("/models/{mid}/complement/parting")
 def complement(mid: str):
-    """P：胶位标完后，按补集生成分型面草稿。"""
+    """P：胶位标完后，按胶位轮廓生成分型面草稿。"""
     return _call(_s(mid).complement_parting)
 
 

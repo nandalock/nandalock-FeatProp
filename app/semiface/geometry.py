@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import OCP.collections as C
-from OCP.BRep import BRep_Tool
+from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Curve2d, BRepAdaptor_Surface
 from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing, BRepBuilderAPI_Transform
 from OCP.BRepBndLib import BRepBndLib
@@ -28,8 +28,9 @@ from OCP.STEPControl import STEPControl_Reader
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN, TopAbs_ON, TopAbs_REVERSED
 from OCP.TopExp import TopExp, TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
-from OCP.TopoDS import TopoDS
+from OCP.TopoDS import TopoDS, TopoDS_Compound
 from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Pnt2d, gp_Trsf, gp_Vec
+from OCP.ShapeFix import ShapeFix_Face
 
 from .hole_topology import HoleOpening, find_hole_openings
 from .patches import COPLANAR, SmallShell, build_small_shells
@@ -384,6 +385,43 @@ def load_model(path: str, params: dict) -> Model:
     return m
 
 
+def _repair_sewn_faces(sewn, fmap):
+    """repair faces whose wire was broken by sewing tiny edges.
+
+    Some STEP faces contain sub-tolerance edges; BRepBuilderAPI_Sewing can leave
+    an edge without curve geometry in the sewn wire, which makes BRepGProp report
+    zero area and prevents meshing. ShapeFix_Face removes the broken edge.
+    """
+    fixed = {}
+    for i in range(1, fmap.Size() + 1):
+        face = TopoDS.Face(fmap.FindKey(i))
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        if float(props.Mass()) > 1e-8:
+            continue
+        fix = ShapeFix_Face(face)
+        fix.Perform()
+        repaired = fix.Face()
+        if repaired.Orientation() != face.Orientation():
+            repaired = repaired.Reversed()
+        props2 = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(repaired, props2)
+        if float(props2.Mass()) > 1e-8:
+            fixed[i] = TopoDS.Face(repaired)
+    if not fixed:
+        return sewn, fmap, []
+    builder = BRep_Builder()
+    compound = TopoDS_Compound()
+    builder.MakeCompound(compound)
+    newmap = C.IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher()
+    for i in range(1, fmap.Size() + 1):
+        face = fixed[i] if i in fixed else TopoDS.Face(fmap.FindKey(i))
+        builder.Add(compound, face)
+        if newmap.Add(face) != i:
+            return sewn, fmap, []
+    return compound, newmap, sorted(fixed)
+
+
 def _sew(shape, gp):
     """缝合独立曲面（PowerMill/Autodesk 导出的 STEP 常见），面号保持原始顺序。
 
@@ -409,8 +447,12 @@ def _sew(shape, gp):
     TopExp.MapShapes_s(sewn, TopAbs_FACE, chk)
     if chk.Size() != fmap.Size() or any(chk.FindIndex(fmap.FindKey(i)) == 0 for i in range(1, fmap.Size() + 1)):
         return shape, orig, {"sewn": False, "faces": orig.Size(), "reason": "缝合后面集合变化，已回退"}
-    return sewn, fmap, {"sewn": True, "faces": fmap.Size(), "tolerance": tol,
-                        "free_edges": sew.NbFreeEdges(), "multiple_edges": sew.NbMultipleEdges()}
+    sewn, fmap, repaired = _repair_sewn_faces(sewn, fmap)
+    info = {"sewn": True, "faces": fmap.Size(), "tolerance": tol,
+            "free_edges": sew.NbFreeEdges(), "multiple_edges": sew.NbMultipleEdges()}
+    if repaired:
+        info["repaired_faces"] = len(repaired)
+    return sewn, fmap, info
 
 
 def _face_info(i, f, gp, pull, sp) -> Face:

@@ -1,4 +1,5 @@
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -9,6 +10,7 @@ from OCP.gp import gp_Ax1, gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf
 from semiface import load_params
 from semiface.geometry import build_model
 from semiface.insert_pocket import SeatSearch, describe, find_insert_seeds
+from semiface.insert_support import insertability, wall_support
 from semiface.measure import quality_gate
 from semiface.session import Session
 
@@ -106,3 +108,51 @@ def test_enclosed_seat_stays_enclosed():
     a = find_insert_seeds(m, None, params)["reference"]
     assert a["face"] == seed and a["feature"]["seat_type"] == "封闭式"
     assert not a["feature"]["exit_faces"]
+
+
+def _wall_face(fid, x0, x1, normal=(1., 0., 0.), *, y0=-5., y1=5., z0=0., z1=10.):
+    def corner(x, y, z):
+        return [x, y, z]
+
+    a = corner(x0, y0, z0)
+    b = corner(x0, y1, z0)
+    c = corner(x1, y1, z1)
+    d = corner(x1, y0, z1)
+    tris = np.array([[a, b, c], [a, c, d]], dtype=float)
+    pts = tris.reshape(-1, 3)
+    normal = np.asarray(normal, dtype=float)
+    normal /= np.linalg.norm(normal)
+    return SimpleNamespace(
+        id=fid, normal=normal, centroid=pts.mean(axis=0), area=10.0,
+        tris=tris, zmin=float(min(z0, z1)), zmax=float(max(z0, z1)))
+
+
+def test_nonparallel_wall_support_and_insertability_evidence():
+    params = load_params()
+    p = params["features"]["镶件位"]
+    seed = SimpleNamespace(
+        id=1, normal=np.array([0., 0., 1.]), centroid=np.array([0., 0., 0.]),
+        area=100.0, tris=np.empty((0, 3, 3)), zmin=0., zmax=0.)
+    # 两面互相垂直的侧壁，没有后壁、不与任何开口方向匹配。
+    wall_x = _wall_face(10, 10., 10., (1., 0., 0.))
+    wall_y = _wall_face(20, -5., 5., (0., 1., 0.), y0=10., y1=10.)
+    model = SimpleNamespace(faces={1: seed, 10: wall_x, 20: wall_y})
+    support = wall_support(model, {10, 20}, 1, 20., params)
+    assert support["wall_count"] == 2
+    assert support["height_ratio"] >= p["side_support"]["min_height_ratio"]
+    assert support["direction_dispersion"] >= p["side_support"]["min_direction_dispersion"]
+
+    vertical = insertability(model, {10, 20}, 1, 20., params)
+    assert vertical["feasible"] and vertical["score"] == 1.0
+    assert not vertical["undercut_faces"]
+
+    undercut = _wall_face(30, 10., 7., (1., 0., 0.))
+    model.faces[30] = undercut
+    bad = insertability(model, {30, 20}, 1, 20., params)
+    assert not bad["feasible"] and 30 in bad["undercut_faces"]
+    assert bad["score"] < 1.0
+
+    expanded = _wall_face(31, 7., 10., (1., 0., 0.))
+    model.faces[31] = expanded
+    good = insertability(model, {31, 20}, 1, 20., params)
+    assert good["feasible"] and 31 in good["expansion_faces"]

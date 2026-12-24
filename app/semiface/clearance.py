@@ -5,10 +5,10 @@ from dataclasses import dataclass, field
 import time
 import numpy as np
 
-from .chamfer import _fit_circle, measure_chamfer_face
-from .slide_groove import (SlideFrame, _hole_opening, frame_from_dict, frame_scale,
-                           frame_spans, slide_link_config, unit)
-from .vent_clearance import (analyze_vent_groove, quick_vent_prefilter, short_vent,
+from .chamfer import ROUND, _fit_circle, measure_chamfer_face
+from .slide_groove import (SlideFrame, _hole_opening, chamfer_area_limit, chamfer_width_limit,
+                           frame_from_dict, frame_scale, frame_spans, slide_link_config, unit)
+from .vent_clearance import (_edge_points, analyze_vent_groove, quick_vent_prefilter, short_vent,
                              vent_config, vent_profile_similarity)
 
 
@@ -31,6 +31,7 @@ class Region:
     pending_review: dict[str, dict] = field(default_factory=dict)
     relief_evidence: dict = field(default_factory=dict)
     vent_evidence: dict = field(default_factory=dict)
+    parting_evidence: dict = field(default_factory=dict)
 
     @property
     def dimension(self):
@@ -64,27 +65,33 @@ def _side_cylinder(face, cfg):
     return radius, center, np.cross(axis, [0., 0., 1.])
 
 
-def _drop(model, strip, wall, support, tol):
-    """在两条共边的重合区取横断面。用立壁网格插值得到同一位置上下边的 Z 差。"""
-    def endpoints(i):
-        return np.array([pt for eid in model.edge(wall, i).edge_ids
-                         for pt in model.topology_edges[eid].endpoints])
+def _edge_normal(face, points):
+    """取靠近共边的采样法向，避免大曲面平均法向掩盖局部走向。"""
+    if not len(face.samples):
+        return unit(face.normal)
+    distances = np.linalg.norm(face.samples - points.mean(axis=0), axis=1)
+    return unit(face.sample_normals[distances.argmin()])
 
-    a, b = endpoints(strip), endpoints(support)
-    if not len(a) or not len(b):
+
+def _drop(model, strip, wall, support, tol, *, frame=None):
+    """在上下共边重叠段切立壁网格。默认量 Z 差，有分型基准时量局部法向落差。"""
+    _, a = _edge_points(model, wall, strip)
+    _, b = _edge_points(model, wall, support)
+    tris = np.asarray(model.faces[wall].tris)
+    if a is None or b is None or not len(tris):
         return
+    if frame is not None:
+        a, b, tris = a @ frame, b @ frame, tris @ frame
     axis = np.ptp(a[:, :2], axis=0).argmax()
     lo = max(a[:, axis].min(), b[:, axis].min())
     hi = min(a[:, axis].max(), b[:, axis].max())
     if hi - lo <= tol:
         return
-    tris = np.asarray(model.faces[wall].tris)
-    if not len(tris):
-        return
     u, w = tris.reshape(-1, 3), np.roll(tris, 1, axis=1).reshape(-1, 3)
-    # 以带面共边的端点判断带面在立壁的上沿还是下沿。端点附近取样避开端封边。
+    # 分型边被拆短时，下沿两端可能都在重叠区外。此时反过来验证分型边位于上沿。
+    use_top = frame is not None and not np.any((a[:, axis] >= lo - tol) & (a[:, axis] <= hi + tol))
     drops = []
-    for point in a:
+    for point in (b if use_top else a):
         x = point[axis]
         if not lo - tol <= x <= hi + tol:
             continue
@@ -94,7 +101,8 @@ def _drop(model, strip, wall, support, tol):
         if len(p) < 2:
             continue
         z = p[:, 2] + (x - p[:, axis]) * delta[:, 2] / delta[:, axis]
-        if abs(point[2] - z.min()) <= max(2*tol, np.ptp(z)*0.15):
+        target = z.max() if use_top else z.min()
+        if abs(point[2] - target) <= max(2*tol, np.ptp(z)*0.15):
             drops.append(np.ptp(z))
     return float(np.median(drops)) if drops else None
 
@@ -251,7 +259,7 @@ class ClearanceIndex:
     def _expand_slide_instance(self, inst: dict, body_all: set[int]) -> dict | None:
         frame: SlideFrame = inst["frame"]
         link = self.link_cfg
-        min_scale, _, _ = frame_scale(frame)
+        min_scale, _, cross = frame_scale(frame)
         slide_id = inst["slide_id"]
         reliable = [f for f in inst["reliable_seeds"]
                     if f not in self.removed_seeds and f not in body_all
@@ -283,13 +291,23 @@ class ClearanceIndex:
                 if nb in strong or nb in pending_weak:
                     continue
                 stop = self._clearance_stop(frame, nb, w, body_all)
+                metric = None
+                if stop == "LARGE_MAIN_FACE":
+                    # 圆倒角是曲面过渡；几何拟合确认是窄圆倒角时，允许略高于
+                    # 普通主体面的面积上限，避免把行位槽边界的圆倒角当作大主体面截断。
+                    metric = self._strict_metric(nb)
+                    if (metric and metric.get("type") == ROUND
+                            and metric.get("width") is not None
+                            and float(metric["width"]) <= chamfer_width_limit(metric, min_scale, link)
+                            and self.faces[nb].area <= chamfer_area_limit(metric, cross, link)):
+                        stop = None
                 if stop:
                     diagnostics[nb] = stop
                     continue
-                metric = self._strict_metric(nb)
+                if metric is None:
+                    metric = self._strict_metric(nb)
                 if (metric and metric.get("width") is not None
-                        and float(metric["width"])
-                        <= min_scale * float(link["max_chamfer_width_ratio"])):
+                        and float(metric["width"]) <= chamfer_width_limit(metric, min_scale, link)):
                     nw = float(metric["width"])
                     normal = unit(self.faces[nb].normal)
                     guide_axis = frame.D if frame.mode == "blind" else frame.B
@@ -671,17 +689,18 @@ class ClearanceIndex:
                 })
         self.transition_blocked = blocked
 
-    def _register(self, kind, body, walls, width, scale, refs=()):
+    def _register(self, kind, body, walls, width, scale, refs=(), *, protected=()):
         core = body | walls
         roles = dict.fromkeys(body, "body")
         roles.update(dict.fromkeys(walls, "wall"))
+        excluded = set(refs).union(protected)
         # 只收一圈有两个折边的窄面，倒角不作通往另一结构的桥。
-        for i in (self._neighbors(core) & self.free) - set(refs):
+        for i in (self._neighbors(core) & self.free) - excluded:
             if self._bevel(i, width):
                 roles[i] = "chamfer"
         # 两个倒角之间可能是独立的窄过渡片，只补两端都已确定的片段。
         bevels = {i for i in roles if roles[i] == "chamfer"}
-        for i in (self._neighbors(bevels) & self.free) - roles.keys() - set(refs):
+        for i in (self._neighbors(bevels) & self.free) - roles.keys() - excluded:
             nbs = set(self.model.neighbors(i))
             if len(nbs) == 2 and nbs <= bevels:
                 lengths = [self.model.edge(i, j).length for j in nbs]
@@ -1047,6 +1066,108 @@ class ClearanceIndex:
             "reference_faces": refs,
         }
 
+    def _parting_bands(self, parting, lower, upper, min_area, near_edge):
+        """从分型边界找真正连接上下两侧的短立壁，再合并同一低台上的碎面。"""
+        m, F = self.model, self.faces
+        cfg = self.cfg["parting_band"]
+        pull = unit(self.params["pull_direction"])
+        parallel = np.cos(np.radians(cfg["max_normal_deg"]))
+        min_fold = cfg["min_wall_angle_deg"]
+        max_wall_width = upper / np.sin(np.radians(min_fold))
+        slide_seeds = set(self.slide_seeds)
+        hits = {}
+        for high in sorted(parting):
+            for wall in m.neighbors(high):
+                if wall not in self.free or wall in slide_seeds:
+                    continue
+                top = m.edge(high, wall)
+                if _fold(top) < min_fold or top.length <= self.tol:
+                    continue
+                _, points = _edge_points(m, wall, high)
+                if points is None:
+                    continue
+                up = _edge_normal(F[high], points)
+                if abs(up @ pull) < self.cfg["min_band_nz"]:
+                    continue
+                if up @ pull < 0:
+                    up = -up
+                # 以局部分型切平面为基准。下沿必须在退让侧，不能隔着立壁反向上台。
+                chord = points[-1] - points[0]
+                along = unit(chord - (chord @ up) * up)
+                if not along.any():
+                    continue
+                frame = np.column_stack((along, np.cross(up, along), up))
+                for low in m.neighbors(wall):
+                    if low not in self.free or low in slide_seeds:
+                        continue
+                    bottom = m.edge(wall, low)
+                    if _fold(bottom) < min_fold or bottom.length <= self.tol:
+                        continue
+                    # 用长边估算壁宽，避免只因局部共边很短而否决拆分平台。
+                    if F[wall].area > max(top.length, bottom.length) * max_wall_width:
+                        continue
+                    _, base = _edge_points(m, wall, low)
+                    if base is None or abs(_edge_normal(F[low], base) @ up) < parallel:
+                        continue
+                    depth = _drop(m, low, wall, high, self.tol, frame=frame)
+                    if depth is not None and lower <= depth <= upper:
+                        hits.setdefault(low, []).append((wall, high, depth))
+
+        # 只从有截面证据的下沿起步，沿同一平台扩展。分型面和已标功能面不在 free 中。
+        visited = set()
+        blocked = slide_seeds | {w for rows in hits.values() for w, _, _ in rows}
+        protected = blocked.union(hits)
+        weights = cfg["weights"]
+        typical_min, typical_max = cfg["typical_drop_mm"]
+        for start in sorted(hits):
+            if start in visited or start in blocked:
+                continue
+            queue = [start]
+            visited.add(start)
+            for i in queue:
+                for j in m.neighbors(i):
+                    if j in visited or j in blocked or j not in self.free:
+                        continue
+                    if _fold(m.edge(i, j)) > self.cfg["max_turn_deg"]:
+                        continue
+                    if j not in hits and abs(np.mean(F[j].sample_normals @ pull)) < self.cfg["min_band_nz"]:
+                        continue
+                    if abs(F[i].normal @ F[j].normal) < parallel:
+                        continue
+                    visited.add(j)
+                    queue.append(j)
+            body = set(queue)
+            links = [(i, w, h, d) for i in queue for w, h, d in hits.get(i, ())]
+            walls = {w for _, w, _, _ in links}
+            high_faces = {h for _, _, h, _ in links}
+            area = sum(F[i].area for i in queue)
+            if area < min_area * cfg["min_area_factor"]:
+                continue
+            # 四周全为回到分型面的短壁时先留给封闭凹槽。窄长排气结构留给排气联动。
+            boundary = self._neighbors(body)
+            if not boundary - walls:
+                continue
+            depth = float(np.median([d for _, _, _, d in links]))
+            perimeter = sum(m.edge(i, j).length for i in queue for j in m.neighbors(i)
+                            if j not in body)
+            if 2 * area < perimeter * depth * cfg["min_width_step_ratio"]:
+                continue
+            evidence = {
+                "typical_drop": typical_min <= depth <= typical_max,
+                "near_edge": any(near_edge(F[i]) for i in queue),
+                "continuous": len(walls) > 1,
+                "broad": area >= min_area,
+            }
+            score = sum(weights[key] for key, present in evidence.items() if present)
+            region = self._register("外围退让带", body, walls, upper, depth, protected=protected)
+            region.parting_evidence = {
+                "source": "PARTING_SHORT_WALL", "score": score,
+                "parting_faces": sorted(high_faces), "wall_faces": sorted(walls),
+                "lower_faces": sorted(body & hits.keys()), "step_height": round(depth, 3),
+                "signals": {k: bool(v) for k, v in evidence.items()},
+            }
+        self.regions.sort(key=lambda r: (-r.parting_evidence["score"], r.seed))
+
     def _bands(self):
         F, cfg, m = self.faces, self.cfg, self.model
         margin = self.short * cfg["edge_band_ratio"]
@@ -1056,9 +1177,15 @@ class ClearanceIndex:
             return (min((f.bbox_min-m.bbox_min)[:2]) <= margin or
                     min((m.bbox_max-f.bbox_max)[:2]) <= margin)
 
-        pool = {i for i in self.free if abs(F[i].nz) >= cfg["min_band_nz"]
-                and near_edge(F[i])}
         min_area = cfg["min_band_area_ratio"] * self.short**2
+        parting = {i for i, label in self.labels.items() if label == "分型面" and i in F}
+        if parting:
+            self._parting_bands(parting, lower, upper, min_area, near_edge)
+        # 兼容无分型面和只确认了部分分型面的会话。已定位区域不能重复成为外沿种子。
+        occupied = {i for r in self.regions for i in r.roles}
+        available = self.free - occupied
+        pool = {i for i in available if abs(F[i].nz) >= cfg["min_band_nz"]
+                and near_edge(F[i])}
         while pool:
             start = min(pool)
             pool.remove(start)
@@ -1075,13 +1202,13 @@ class ClearanceIndex:
             walls = {}
             for i in queue:
                 for j in m.neighbors(i):
-                    if j not in self.free or abs(F[j].nz) > cfg["wall_nz"] or j in walls:
+                    if j not in available or abs(F[j].nz) > cfg["wall_nz"] or j in walls:
                         continue
                     span = max((F[j].bbox_max-F[j].bbox_min)[:2])
                     if span <= self.tol or F[j].area > span * upper:
                         continue
                     for k in m.neighbors(j):
-                        if k in body or abs(F[k].nz) < cfg["min_band_nz"]:
+                        if k in body or k in occupied or abs(F[k].nz) < cfg["min_band_nz"]:
                             continue
                         if self.labels.get(k) not in (None, "分型面"):
                             continue
@@ -1094,14 +1221,14 @@ class ClearanceIndex:
             if walls:
                 # 同一条退让带也会被局部平台截断。只附加共边的薄立壁，不跨到平台。
                 rim = set(walls)
-                for j in self._neighbors(body) & self.free:
+                for j in self._neighbors(body) & available:
                     if abs(F[j].nz) > cfg["wall_nz"]:
                         continue
                     span = max((F[j].bbox_max-F[j].bbox_min)[:2])
                     if span > self.tol and F[j].area <= span * width:
                         rim.add(j)
                 self._register("外围退让带", body, rim, width,
-                               float(np.median(list(walls.values()))))
+                               float(np.median(list(walls.values()))), protected=occupied)
 
     def _vent_contact_context(self):
         owners: dict[int, set[int]] = {}
@@ -1375,6 +1502,8 @@ class ClearanceIndex:
                 "vent_width": (getattr(r, "vent_evidence", None) or {}).get("width"),
                 "vent_depth": (getattr(r, "vent_evidence", None) or {}).get("depth"),
             }
+            if getattr(r, "parting_evidence", None):
+                item["parting_evidence"] = r.parting_evidence
             if getattr(r, "relief_evidence", None):
                 item["relief_evidence"] = r.relief_evidence
             if getattr(r, "vent_evidence", None):
@@ -1444,6 +1573,7 @@ class ClearanceIndex:
                 "connector_faces": list(getattr(r, "connector_faces", ())),
                 "removed_seeds": list(getattr(r, "removed_seeds", ())),
                 **({"relief_evidence": r.relief_evidence} if r.relief_evidence else {}),
+                **({"parting_evidence": r.parting_evidence} if getattr(r, "parting_evidence", None) else {}),
                 **({"vent_evidence": r.vent_evidence} if getattr(r, "vent_evidence", None) else {}),
                 r.dimension: round(r.scale, 3),
             })

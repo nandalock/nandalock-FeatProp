@@ -260,13 +260,18 @@ def _runner(m, result, faces, params):
     if channel:
         attached = sorted(runner_attachments(result))
         return {"section": "分片 U 形槽", "width": _r(channel.width), "depth": _r(channel.depth),
-                "verified_sections": channel.sections, "runner_faces": sorted(channel.faces.intersection(faces)),
+                "verified_sections": channel.sections, "flow_steps": channel.advances,
+                "runner_faces": sorted(channel.faces.intersection(faces)),
                 "bridged_holes": [], "attached_faces": attached, "attached_face_count": len(attached),
                 "attached_area": _r(sum(m.faces[i].area for i in attached)), "seed_only": False}
     recovered = result.ctx.get("open_shell_groove")
+    flow = result.ctx.get("round_flow")
+    stats = flow.stats(set(faces)) if flow is not None else {}
     attached = sorted(runner_attachments(result))
     attachment_attrs = {"attached_faces": attached, "attached_face_count": len(attached),
                         "attached_area": _r(sum(m.faces[f].area for f in attached))}
+    if "runner_terminal_candidates" in result.ctx:
+        attachment_attrs["terminal_candidates"] = result.ctx["runner_terminal_candidates"]
     if recovered is not None:
         rf = sorted(recovered["faces"].intersection(faces))
         bridged = [f for f in result.passed() if f not in attached]
@@ -282,12 +287,13 @@ def _runner(m, result, faces, params):
             for lo, hi in sorted(spans):
                 length += max(0.0, hi - max(lo, end))
                 end = max(end, hi)
-        return {"radius": _r(result.ctx["radius"]), "section": "圆形/半圆", "runner_faces": rf,
+        return {**stats, "radius": _r(result.ctx["radius"]), "section": "圆形/半圆", "runner_faces": rf,
                 "length_approx": _r(length), "bridged_holes": bridged,
                 "end_or_trapezoid_faces": [], **attachment_attrs,
                 "seed_only": bool(result.ctx.get("seed_only")) and len(faces) <= 1}
 
-    rf = [f for f in faces if runner_body(m.faces[f], params)]
+    rf = [f for f in faces if runner_body(m.faces[f], params)
+          or (flow is not None and flow.ports.get(f))]
     if result.ctx.get("seed_only") and not rf:
         # A trusted seed may be a spline face that runner_body() cannot classify.
         rf = list(faces)
@@ -305,7 +311,7 @@ def _runner(m, result, faces, params):
             t = points @ F.axis_dir
             length += float(t.max() - t.min())
     planes = [f for f in faces if m.faces[f].stype == "plane"]
-    return {"radius": _r(result.ctx.get("radius")), "section": "圆形/半圆" if rf else "梯形",
+    return {**stats, "radius": _r(result.ctx.get("radius")), "section": "圆形/半圆" if rf else "梯形",
             "runner_faces": rf, "length_approx": _r(length), "bridged_holes": result.passed(),
             "end_or_trapezoid_faces": planes, **attachment_attrs,
             "seed_only": bool(result.ctx.get("seed_only")) and len(faces) <= 1}
@@ -432,7 +438,13 @@ def _mating(m, faces):
 def _parting(m, result, faces):
     labels = _labels(result)
     zs = [m.faces[f].zmin for f in faces] + [m.faces[f].zmax for f in faces]
-    return {"glue_face_count": sum(1 for v in labels.values() if v == "胶位面"),
+    return {"glue_face_count": result.ctx.get("glue_face_count", sum(v == "胶位面" for v in labels.values())),
+            "glue_source": result.ctx.get("glue_source", "session"),
+            "parting_seeds": result.ctx.get("parting_seeds", result.start),
+            "runner_side_reviews": result.ctx.get("runner_side_reviews", []),
+            "runner_side_barriers": result.ctx.get("runner_side_barriers", {}),
+            "recess_seeds": [i for i, kind in result.ctx.get("seed_profiles", {}).items() if kind == "recess"],
+            "raised_seeds": [i for i, kind in result.ctx.get("seed_profiles", {}).items() if kind == "raised"],
             "z_range": [_r(min(zs)), _r(max(zs))]}
 
 
@@ -457,9 +469,15 @@ def quality_gate(m, ftype, attrs) -> list[str]:
         limit = attrs.get("max_face_count")
         if limit and attrs.get("face_count", 0) > limit:
             errs.append(f"行位槽面数异常：{attrs.get('face_count')} > {limit}")
+    elif ftype == "镶件位" and attrs.get("through_seat"):
+        if not attrs.get("seat_supported"):
+            errs.append("贯穿安装位的台肩、背面围壁和主体截面不完整或不连通")
     elif ftype in POCKET_TYPES:
         if not attrs.get("floor_faces"):
             errs.append("缺底面")
+        if ftype == "镶件位" and attrs.get("pusher_conflict"):
+            errs.append(f"底部有居中贯穿孔，请复核是否为推块（镶件位 {attrs['insert_score']} 分，"
+                        f"推块 {attrs['pusher_score']} 分）")
         if ftype == "镶件位" and attrs.get("open_directions"):
             if not attrs.get("seat_supported"):
                 errs.append("开放安装位缺少有效安装壁或外侧开口证据")
