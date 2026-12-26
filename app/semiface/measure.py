@@ -191,7 +191,8 @@ def _slide(m, result, faces, params):
 
 
 def _tiger(m, faces, params, ctx):
-    tops = [f for f in faces if m.faces[f].slope_class == "平坦面" and not m.faces[f].fillet]
+    tops = ([f for f in faces if f in ctx["tops"]] if "tops" in ctx else
+            [f for f in faces if m.faces[f].slope_class == "平坦面" and not m.faces[f].fillet])
     walls = [f for f in faces if f not in tops and not m.faces[f].fillet]
     angs = [wall_angle_to_horizontal(m.faces[f]) for f in walls]
     wall_set = set(walls)

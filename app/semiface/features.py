@@ -18,6 +18,7 @@ import numpy as np
 from OCP.TopAbs import TopAbs_REVERSED
 
 from .geometry import Model
+from .tiger_cap import complete_cap, cap_member, wall_plan
 from .engraving import text_clusters
 from .grow import grow
 from .patches import CONTINUOUS, COPLANAR, WALL_RING
@@ -254,7 +255,7 @@ class TigerRule(Rule):
     """虎口。凸虎口：台顶 → （穿过顶部倒角/圆角过渡面）→ 侧壁；凹虎口：底面 → 侧壁。
 
     种子面必须直接点台顶/底面，不从侧壁或倒角自动回找台顶。
-    侧壁不区分朝向，角度在 70°–90° 内即收入。
+    组合台面按外围共边寻找定位壁，侧壁角度只作初筛。
     """
     name = "虎口"
 
@@ -356,28 +357,39 @@ class TigerRule(Rule):
         return sorted(set(out))
 
     def normalize(self, m, seed, session):
-        """工程师必须点平坦的台顶或凹虎口底面；允许合并相连共面片。"""
+        picked = list(seed) if isinstance(seed, (list, tuple)) else [seed]
+        seed = picked[0]
         f = m.faces[seed]
         big = self.P["large_flat_area_ratio"] * m.total_area
-        if f.slope_class != "平坦面":
-            raise ValueError("虎口种子必须是平坦面（凸虎口台顶或凹虎口底面）；请勿点击侧壁或倒角")
-        if f.outer_wall:
-            raise ValueError("种子面位于模具外壁，不能作为虎口台面")
-        if m.area_of(seed) >= big:
-            raise ValueError("种子面面积过大，像分型面；请点虎口的台顶或凹虎口底面")
-        start = [seed]
-        own = {seed}
-        female = self._female_patch(m, start, session)
-        if not female:
-            etypes = [m.edge(face, n).etype for face in start
-                      for n in m.neighbors(face) if n not in own]
-            female = etypes.count("concave") > etypes.count("convex")
+        if any(i not in m.faces or m.faces[i].outer_wall for i in picked):
+            raise ValueError("种子面不存在或位于模具外壁，不能作为虎口台面")
+        if any(not cap_member(m.faces[i], self.P) and
+               (len(picked) == 1 or self.wall_ok(m.faces[i]) or m.faces[i].fillet
+                or is_transition(m, m.faces[i], self.params)) for i in picked):
+            raise ValueError("虎口种子请选台顶或凹虎口底面，可多选相连斜面；请勿点击侧壁或倒角")
+        start = complete_cap(m, picked, self.P, session.labels)
+        own = set(start)
+        if sum(m.faces[i].area for i in own) >= big:
+            raise ValueError("种子区域面积过大，像分型面；请点虎口的台顶或凹虎口底面")
+        compound = len(start) > 1 or f.slope_class != "平坦面"
+        plan = {}
+        if compound:
+            female, walls, bridges = wall_plan(self, m, own, session.labels)
+            if len(walls) < 2:
+                raise ValueError("组合台面外围缺少有效虎口定位壁，请检查选区")
+            plan = {"cap_walls": walls, "cap_bridges": bridges}
+        else:
+            female = self._female_patch(m, start, session)
+            if not female:
+                etypes = [m.edge(seed, n).etype for n in m.neighbors(seed)]
+                female = etypes.count("concave") > etypes.count("convex")
         allow_holes = (seed in m.hole_support_faces or
                        any(seed in opening.support_faces for opening in m.hole_openings))
         return list(start), {
-            "female": female, "tops": own,
-            "top_z": f.zmax,
-            "top_center": np.asarray(f.centroid, dtype=float),
+            **plan, "female": female, "tops": own,
+            "top_z": max(m.faces[i].zmax for i in own),
+            "top_center": np.average([m.faces[i].centroid for i in start], axis=0,
+                                     weights=[m.faces[i].area for i in start]),
             "allow_holes": allow_holes,
             "seed": seed,
             "bottom_chamfer_faces": set(), "bottom_fillet_faces": set(),
@@ -387,6 +399,17 @@ class TigerRule(Rule):
     def step(self, m, frm, to, e, ctx, frm_mode):
         t = m.faces[to]
         tol = max(1e-3, float(self.params["geometry"].get("sew_tolerance", 0.0)))
+        if "cap_walls" in ctx:
+            if to in ctx["tops"]:
+                return "in", "SEED"
+            if to in ctx["cap_bridges"]:
+                if ctx["female"]:
+                    key = "bottom_fillet_faces" if t.fillet else "bottom_chamfer_faces"
+                    ctx[key].add(to)
+                return "pass", "CAP_TRANSITION"
+            if to in ctx["cap_walls"] and not hole_like(m, t, self.params):
+                return "in", "CAP_WALL"
+            return "reject", "CAP_BOUNDARY"
         if frm in ctx.get("side_ends", ()):
             return "reject", "SIDE_END_STOP"
         if t.outer_wall:

@@ -304,12 +304,7 @@ def build_model(shape, params: dict, path: str = "") -> Model:
 
 
 def _auto_orient(shape, params: dict):
-    """Flip an upside-down model so the machining face points to +Z.
-
-    The largest horizontal flat face is normally the back face of the block.
-    If it sits above the model Z center, the machining face is below and the
-    whole shape is rotated 180 degrees about the world X axis.
-    """
+    """按两侧支撑面积、近水平整面和局部细节判定加工侧。仅变换内存中的几何。"""
     gp = params.get("geometry", {})
     info = {"enabled": bool(gp.get("auto_orient", True)), "flipped": False}
     if not info["enabled"]:
@@ -324,6 +319,14 @@ def _auto_orient(shape, params: dict):
     zmin = float(box.CornerMin().Z())
     zmax = float(box.CornerMax().Z())
     center_z = 0.5 * (zmin + zmax)
+    thickness = zmax - zmin
+    if thickness <= 2 * z_tol:
+        info["reason"] = "thin_or_ambiguous"
+        return shape, info
+    band = max(z_tol, thickness * float(gp.get("auto_orient_band", 0.08)))
+    support = [0., 0.]
+    largest = [0., 0.]
+    detail = [0., 0.]
     best = None
     index = 0
     explorer = TopExp_Explorer(shape, TopAbs_FACE)
@@ -331,31 +334,45 @@ def _auto_orient(shape, params: dict):
         index += 1
         face = TopoDS.Face(explorer.Current())
         surf = BRepAdaptor_Surface(face)
-        if surf.GetType() == GeomAbs_Plane:
-            direction = surf.Plane().Axis().Direction()
-            if abs(float(direction.Z())) >= flat_nz:
-                props = GProp_GProps()
-                BRepGProp.SurfaceProperties_s(face, props)
-                area = float(props.Mass())
-                if best is None or area > best["area"]:
-                    best = {"face": index, "area": area,
-                            "z": float(_v(props.CentreOfMass())[2])}
+        # 每张面只算一次。跨越上下两侧的模框立壁几乎不参与投票。
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        area = abs(float(props.Mass()))
+        z = float(props.CentreOfMass().Z())
+        side = int(z > center_z)
+        horizontal = (surf.GetType() == GeomAbs_Plane and
+                      abs(surf.Plane().Axis().Direction().Z()) >= flat_nz)
+        if horizontal:
+            if best is None or area > best["area"]:
+                best = {"face": index, "area": area, "z": z}
+            if abs(z - (zmax if side else zmin)) <= band:
+                support[side] += area
+                largest[side] = max(largest[side], area)
+        if not horizontal or abs(z - (zmax if side else zmin)) > band:
+            detail[side] += math.sqrt(area) * abs(z - center_z) / thickness
         explorer.Next()
     info["model_center_z"] = center_z
-    if best is None:
-        info["reason"] = "no_horizontal_plane"
-        return shape, info
-    info.update({"flat_face": best["face"], "flat_area": best["area"],
-                 "flat_z": best["z"]})
-    if best["z"] > center_z + z_tol:
+    if best:
+        info.update(flat_face=best["face"], flat_area=best["area"], flat_z=best["z"])
+    def balance(values):
+        return (values[1] - values[0]) / sum(values) if sum(values) else 0.
+    # 上侧支撑面越宽、下侧几何越丰富，越可能需要翻转。按投影外框归一，
+    # 防止单个小孔底成为唯一大平面，把整件模型翻过来。
+    span = box.CornerMax().X() - box.CornerMin().X()
+    footprint = span * (box.CornerMax().Y() - box.CornerMin().Y())
+    coverage = min(1., sum(support) / footprint) if footprint > 0 else 0.
+    score = coverage * (0.45 * balance(support) + 0.20 * balance(largest)) - 0.35 * balance(detail)
+    margin = float(gp.get("auto_orient_margin", 0.12))
+    info.update(support_areas=support, detail_scores=detail, flip_score=score)
+    if score > margin:
         transform = gp_Trsf()
         transform.SetRotation(
             gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(1.0, 0.0, 0.0)), math.pi)
         shape = BRepBuilderAPI_Transform(shape, transform, True).Shape()
         info["flipped"] = True
-        info["reason"] = "largest_flat_above_center"
+        info["reason"] = "back_on_positive_z"
     else:
-        info["reason"] = "largest_flat_not_above_center"
+        info["reason"] = "back_on_negative_z" if score < -margin else "ambiguous_keep_original"
     return shape, info
 
 

@@ -2,8 +2,8 @@
 # 单位：mm / 度。拔模方向默认 +Z。
 # 所有阈值改这里，不改代码；每次改动请递增 params_version。
 # 规则速查见仓库根目录《FeatProp-特征传播与阻断规则.xlsx》。运行时以本文件和特征规则代码为准。
-params_version: "0.4.85"
-rule_version: "v0.7.52"
+params_version: "0.4.86"
+rule_version: "v0.7.53"
 
 pull_direction: [0, 0, 1]
 
@@ -24,6 +24,8 @@ geometry:
   shell_angle_tol_deg: 0.5    # 共面法向、同一回转面的轴向角差
   shell_wall_min_angle_deg: 60.0  # 围壁相对拔模方向法平面的最小倾角
   auto_orient: true             # STEP 加载后自动摆正：加工面朝 +Z
+  auto_orient_band: 0.08       # 上下极值附近支撑面范围 / 模厚
+  auto_orient_margin: 0.12     # 证据不足时维持原方向
   auto_orient_flat_nz: 0.98     # 平躺面判定：|法向 Z| ≥ 此值
   auto_orient_z_tol: 0.5        # 最大平躺面高于模型 Z 中心超过此值则翻转
 
@@ -292,6 +294,10 @@ features:
       review_score: 60.0
       weights: {axis_parallel: 20, width: 20, height: 20, step: 15, floor_area: 10, section: 10, walls: 5}
   虎口:
+    cap_max_angle: 33.0       # 自动补全台面允许的平均倾角
+    cap_join_angle: 18.0      # 自动跨接的共边最大折角，人工组合不受此限
+    cap_bridge_width_ratio: 0.25  # 过渡带宽度 / 组合台面短边
+    cap_min_wall_drop: 0.06   # 侧壁有效落差 / 台面短边
     side_wall_angle_to_horizontal: [70.0, 90.0]   # 侧壁与水平面夹角范围
     large_flat_area_ratio: 0.08  # 面积 ≥ 全模×此比例的平面不作台顶/凹虎口底面（防止把分型面当底面）
     seed_max_area_ratio: 3.0     # 虎口候选单张面面积 / 参考面面积上限（宽松，仅防超大平面）

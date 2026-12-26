@@ -12,6 +12,7 @@ def load_params(path: str | None = None) -> dict:
     if path:
         features = params.get("features", {})
         defaults = load_params()["features"]
+        features["虎口"] = {**defaults["虎口"], **(features.get("虎口") or {})}
         features["刻字"] = {**defaults["刻字"], **(features.get("刻字") or {})}
         features["分型面"] = {**defaults["分型面"], **(features.get("分型面") or {})}
         side = defaults["分型面"]["runner_side"]

@@ -9,6 +9,7 @@ import numpy as np
 from .insert_pocket import competes_with_tiger
 from .features import TigerRule, is_transition, wall_angle_to_horizontal
 from .geometry import Model
+from .tiger_cap import cap_member, complete_cap, connected_seeds
 from .grow import grow
 from .measure import measure, quality_gate
 
@@ -18,16 +19,16 @@ class _LabelView:
         self.labels = labels
 
 
-def _flat_faces(m: Model, params: dict, labels: dict, text_faces: set[int],
+def _cap_faces(m: Model, params: dict, labels: dict, text_faces: set[int],
                 min_area: float = 0.0, max_area: float | None = None) -> list[int]:
-    """Single flat faces; hole-support faces are kept for scoring."""
+    """台顶拆片只在组合后做尺寸评分。"""
     hp = params["features"]["虎口"]
     allow_hole = bool(hp.get("allow_hole_support_seed", True))
     large = float(hp.get("large_flat_area_ratio", 0.08)) * m.total_area
     floor = max(float(min_area), float(hp.get("seed_search_min_area", 0.5)))
     return sorted(
         f.id for f in m.faces.values()
-        if f.slope_class == "平坦面" and not f.outer_wall
+        if cap_member(f, hp)
         and f.id not in text_faces
         and labels.get(f.id) is None
         and (allow_hole or f.id not in m.hole_support_faces)
@@ -37,36 +38,18 @@ def _flat_faces(m: Model, params: dict, labels: dict, text_faces: set[int],
     )
 
 
-def _wall_direction(m: Model, seed: int, wall: int) -> str | None:
-    center = m.faces[seed].centroid
-    vector = m.faces[wall].centroid[:2] - center[:2]
-    if float((vector ** 2).sum()) <= 1e-12:
-        return None
-    axis = int(abs(vector[0]) >= abs(vector[1]))
-    return ("+X" if vector[axis] >= 0 else "-X") if axis == 0 else \
-           ("+Y" if vector[axis] >= 0 else "-Y")
-
-
-def _seed_type(m: Model, seed: int, params: dict, view: _LabelView) -> bool | None:
-    try:
-        _, ctx = TigerRule(params).normalize(m, seed, view)
-        return bool(ctx.get("female"))
-    except ValueError:
-        return None
-
-
 def _has_hole(m: Model, seed: int) -> bool:
     if seed in m.hole_support_faces:
         return True
     return any(seed in opening.support_faces for opening in m.hole_openings)
 
 
-def _local_structure(m: Model, seed: int, params: dict, female: bool | None) -> dict:
+def _local_structure(m: Model, seed: int, params: dict, female: bool | None, ctx: dict) -> dict:
     """Inspect the seed and one transition layer; merge fragmented walls."""
     rule = TigerRule(params)
     direct: list[int] = []
     transitions: list[int] = []
-    for neighbor in m.neighbors(seed):
+    for neighbor in (() if "cap_walls" in ctx else m.neighbors(seed)):
         face = m.faces[neighbor]
         if face.outer_wall:
             continue
@@ -88,10 +71,13 @@ def _local_structure(m: Model, seed: int, params: dict, female: bool | None) -> 
             if rule.wall_ok(face) and neighbor not in behind:
                 behind.append(neighbor)
 
+    if "cap_walls" in ctx:
+        behind = sorted(ctx["cap_walls"])
+        transitions = sorted(ctx["cap_bridges"])
     walls = sorted(set(direct + behind))
     groups: dict[str, list[int]] = {}
     for wall in walls:
-        direction = _wall_direction(m, seed, wall)
+        direction = rule._wall_direction(m, m.faces[wall], ctx)
         if direction is not None:
             groups.setdefault(direction, []).append(wall)
     angles = [wall_angle_to_horizontal(m.faces[wall]) for wall in walls]
@@ -104,11 +90,11 @@ def _local_structure(m: Model, seed: int, params: dict, female: bool | None) -> 
     elif female:
         base_z = (max(m.faces[f].zmax for f in included)
                   if included else m.faces[seed].zmax)
-        height = base_z - m.faces[seed].zmax
+        height = base_z - ctx["top_z"]
     else:
         base_z = (min(m.faces[f].zmin for f in included)
                   if included else m.faces[seed].zmin)
-        height = m.faces[seed].zmax - base_z
+        height = ctx["top_z"] - base_z
     return {
         "direct_walls": sorted(direct),
         "transitions": sorted(transitions),
@@ -132,30 +118,31 @@ def _local_structure(m: Model, seed: int, params: dict, female: bool | None) -> 
     }
 
 
-def _bbox_span(face, axis: int) -> float:
-    return float(face.bbox_max[axis] - face.bbox_min[axis])
-
-
-def _feature(m: Model, seed: int, params: dict, view: _LabelView) -> dict:
-    face = m.faces[seed]
-    female = _seed_type(m, seed, params, view)
-    structure = _local_structure(m, seed, params, female)
+def _feature(m, picked, params, view):
+    tops, ctx = TigerRule(params).normalize(m, picked, view)
+    seed = tops[0]
+    female = ctx["female"]
+    structure = _local_structure(m, seed, params, female, ctx)
+    low = np.min([m.faces[i].bbox_min for i in tops], axis=0)
+    high = np.max([m.faces[i].bbox_max for i in tops], axis=0)
+    span = high - low
     lo = np.asarray(m.bbox_min, dtype=float)
     hi = np.asarray(m.bbox_max, dtype=float)
     edge_distance = min(
-        float(face.bbox_min[0] - lo[0]), float(hi[0] - face.bbox_max[0]),
-        float(face.bbox_min[1] - lo[1]), float(hi[1] - face.bbox_max[1]))
+        float(low[0] - lo[0]), float(hi[0] - high[0]),
+        float(low[1] - lo[1]), float(hi[1] - high[1]))
     return {
         **structure,
-        "face": seed,
+        "face": seed, "seed_faces": tops,
+        "wall_components": len(connected_seeds(m, structure["walls"])),
+        "relief": float(span[2]) / max(float(max(span[:2])), params["geometry"]["shell_distance_tol"]),
         "female": female,
-        "area": float(face.area),
-        "center": np.asarray(face.centroid, dtype=float),
-        "bbox_min": np.asarray(face.bbox_min, dtype=float),
-        "bbox_max": np.asarray(face.bbox_max, dtype=float),
-        "length": max(_bbox_span(face, 0), _bbox_span(face, 1)),
-        "width": min(_bbox_span(face, 0), _bbox_span(face, 1)),
-        "base_z": float(face.zmax),
+        "area": sum(float(m.faces[i].area) for i in tops),
+        "center": ctx["top_center"],
+        "bbox_min": low, "bbox_max": high,
+        "length": float(max(span[:2])),
+        "width": float(min(span[:2])),
+        "base_z": ctx["top_z"],
         "support_z": float(structure["base_z"]),
         "height": float(structure["height"]),
         "wall_count": structure["wall_count"],
@@ -163,7 +150,7 @@ def _feature(m: Model, seed: int, params: dict, view: _LabelView) -> dict:
         "wall_directions": structure["directions"],
         "wall_angle": structure["wall_angle"],
         "draft_angle": structure["draft_angle"],
-        "has_hole": _has_hole(m, seed),
+        "has_hole": any(_has_hole(m, i) for i in tops),
         "distance_to_outer": edge_distance,
     }
 
@@ -206,7 +193,12 @@ def _wall_similarity(ref: dict, cand: dict) -> float:
     # 保留方向和数量原有的 2:1 比例。角度只在拔模角项计一次。
     directions = _direction_overlap(ref["wall_directions"], cand["wall_directions"])
     count = _ratio(ref["wall_count"], cand["wall_count"])
-    return (2 * directions + count) / 3
+    score = (2 * directions + count) / 3
+    if len(ref.get("seed_faces", ())) > 1 or len(cand.get("seed_faces", ())) > 1:
+        coherence = _ratio(ref["wall_components"], cand["wall_components"])
+        relief = _ratio(ref["relief"], cand["relief"]) if max(ref["relief"], cand["relief"]) > 0 else 1.
+        score *= (coherence + relief) / 2
+    return score
 
 
 def _size_confidence(ref: dict, cand: dict, cfg: dict) -> float:
@@ -369,7 +361,7 @@ def _predictions(ref: dict, high: list[dict], params: dict, center_xy,
 def _probe(m, feature, params, view):
     """复用正式扩散的结构测量，只持有本次搜索的局部结果。"""
     rule = TigerRule(params)
-    seed = feature["face"]
+    seed = feature["seed_faces"]
     try:
         start, ctx = rule.normalize(m, seed, view)
         result = grow(m, rule, start, ctx, view.labels, rule.passable)
@@ -428,7 +420,7 @@ def _pair_matches(verified, probes, params, hp, center_xy):
 def _candidate_record(feature: dict, score: float, details: dict,
                       reasons: list[str], confidence: str, source: str) -> dict:
     attributes = {
-        "face_count": 1,
+        "face_count": len(feature["seed_faces"]),
         "area": round(float(feature["area"]), 4),
         "wall_count": feature["wall_count"],
         "wall_face_count": feature["wall_face_count"],
@@ -445,8 +437,8 @@ def _candidate_record(feature: dict, score: float, details: dict,
     }
     return {
         "face": feature["face"],
-        "seed_faces": [feature["face"]],
-        "faces": [feature["face"]],
+        "seed_faces": feature["seed_faces"],
+        "faces": feature["seed_faces"],
         "female": feature["female"],
         "score": score,
         "confidence": confidence,
@@ -482,21 +474,40 @@ def _candidate_record(feature: dict, score: float, details: dict,
 
 
 def find_tiger_seeds(m: Model, seed_face: int, params: dict,
-                     labels=None, text_groups=None) -> dict:
-    """Score flat faces against the reference tiger; add symmetry candidates."""
-    labels = labels or {}
+                     labels=None, text_groups=None, seed_faces=()) -> dict:
+    """选区按共边分组。每组独立找同类，按整个台面合并重复命中。"""
+    picked = connected_seeds(m, [seed_face, *seed_faces])
+    results = [_search(m, group, params, labels or {}, text_groups) for group in picked]
+    result = results[0]
+    refs = [r["reference"]["seed_faces"] for r in results]
+    taken = {i for group in refs for i in group}
+    merged = {}
+    for key in ("candidates", "pending", "skipped"):
+        items = sorted((item for r in results for item in r[key]),
+                       key=lambda item: (-item["score"], item["face"]))
+        merged[key] = []
+        for item in items:
+            members = item.get("seed_faces", [item["face"]])
+            if taken.isdisjoint(members):
+                merged[key].append(item)
+                taken.update(members)
+    result.update(merged)
+    result["selected_groups"] = picked
+    result["seed_groups"] = refs + [item["seed_faces"] for item in result["candidates"]]
+    counts = result["counts"]
+    counts["high"] = result["count"] = len(result["candidates"])
+    counts["review"] = result["pending_count"] = len(result["pending"])
+    counts["rejected"] = result["rejected_count"] = len(result["skipped"])
+    counts["symmetry"] = sum("symmetry" in item["source"] for item in result["candidates"] + result["pending"])
+    return result
+
+
+def _search(m, picked, params, labels, text_groups):
     text_faces = {f for group in (text_groups or ()) for f in group}
     view = _LabelView(labels)
-    if seed_face not in m.faces:
-        raise ValueError(f"面号不存在：{seed_face}")
-    seed = m.faces[seed_face]
-    if seed.slope_class != "平坦面":
-        raise ValueError("虎口种子搜索的参考面必须是平坦面")
-    if seed.outer_wall:
-        raise ValueError("虎口参考面位于模具外壁")
-
+    seed_face = picked[0]
     hp = copy.deepcopy(params["features"]["虎口"])
-    ref = _feature(m, seed_face, params, view)
+    ref = _feature(m, picked, params, view)
     if ref["female"] is None:
         raise ValueError("虎口参考面局部无法判型")
     if ref["wall_count"] < 2:
@@ -509,14 +520,24 @@ def find_tiger_seeds(m: Model, seed_face: int, params: dict,
     ref_diag = math.hypot(ref["length"], ref["width"])
     sym["search_radius"] = float(sym.get("search_radius_ratio", 1.5)) * max(1.0, ref_diag)
 
-    max_area = float(seed.area) * float(hp.get("seed_max_area_ratio", 3.0)) + 1e-6
-    faces = _flat_faces(m, params, labels, text_faces, 0.0, max_area)
-    features: dict[int, dict] = {}
+    max_area = ref["area"] * hp["seed_max_area_ratio"]
+    faces = _cap_faces(m, params, labels, text_faces, 0.0, max_area)
+    features = {}
     predictions = _predictions(ref, [], params, center_xy, (lo, hi))
+    seen = set(ref["seed_faces"])
     for face in faces:
-        if face == seed_face:
+        if face in seen:
             continue
-        features[face] = _feature(m, face, params, view)
+        members = complete_cap(m, [face], hp, labels)
+        seen.update(members)
+        if text_faces.intersection(members) or sum(m.faces[i].area for i in members) > max_area:
+            continue
+        # 平面优先作为兼容旧接口的代表面；评分、测量、试扩散使用完整组合。
+        members.sort(key=lambda i: (m.faces[i].slope_class != "平坦面", -m.faces[i].area, i))
+        try:
+            features[members[0]] = _feature(m, members, params, view)
+        except ValueError:
+            continue
 
     cfg = hp["seed_scoring"]
     auto = float(cfg["auto_accept_score"])
@@ -604,6 +625,10 @@ def find_tiger_seeds(m: Model, seed_face: int, params: dict,
                              "reasons": reasons, **extra})
             continue
         confidence = "high" if score >= auto and probe is not None else "review"
+        if (len(feature["seed_faces"]) > 1 or feature["relief"] > 0) and (
+                feature["wall_components"] > ref["wall_components"]):
+            reasons.append(f"定位壁分为 {feature['wall_components']} 段，比参考结构分散，待确认")
+            confidence = "review"
         if probe and probe.get("insert_review"):
             reasons.append("底面存在固定孔和安装围壁，可能是镶件位，请人工确认")
             confidence = "review"
@@ -620,10 +645,10 @@ def find_tiger_seeds(m: Model, seed_face: int, params: dict,
         "seed_face": seed_face,
         "reference": {
             "face": seed_face,
-            "area": round(float(seed.area), 4),
+            "area": round(ref["area"], 4), "seed_faces": ref["seed_faces"],
             "female": ref["female"],
-            "bbox_min": [round(float(v), 4) for v in seed.bbox_min],
-            "bbox_max": [round(float(v), 4) for v in seed.bbox_max],
+            "bbox_min": [round(float(v), 4) for v in ref["bbox_min"]],
+            "bbox_max": [round(float(v), 4) for v in ref["bbox_max"]],
             "feature": {
                 "area": round(float(ref["area"]), 4),
                 "center": [round(float(v), 4) for v in ref["center"]],

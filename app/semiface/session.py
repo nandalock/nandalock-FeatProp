@@ -123,7 +123,7 @@ class Session:
             rule.collect_low_faces(self.m, r, self)
         return r
 
-    def _grow_with_labels(self, ftype: str, seed: int, labels: dict[int, str],
+    def _grow_with_labels(self, ftype: str, seed: int | list[int], labels: dict[int, str],
                           active_followup: dict | None = None) -> GrowthResult:
         """Grow one feature against a temporary label overlay (global batches)."""
         rule = make_rule(ftype, self.params)
@@ -781,7 +781,7 @@ class Session:
             original.update(runner_attachments(d.result))
         elif d.ftype == "虎口":
             if d.original_context is None:
-                d.original_context = set(self._tiger_context(original))
+                d.original_context = set(self._tiger_preview_context(original, d.result))
             original.update(d.original_context)
         elif d.ftype == "水口":
             if d.original_related is None:
@@ -855,6 +855,12 @@ class Session:
         if d.ftype == "流道":
             fs.difference_update(d.result.passed())
         return sorted(fs)
+
+    def _tiger_preview_context(self, feature_faces: set[int], result) -> list[int]:
+        # 组合台面仅展示从台面到定位壁的已验证路径，与批量扩散一致。
+        if "cap_walls" in result.ctx:
+            return []
+        return self._tiger_context(feature_faces)
 
     def _tiger_context(self, feature_faces: set[int]) -> list[int]:
         """虎口轮廓围住的未标注面（低台阶等），只进展示/上色，不进质量门。"""
@@ -980,7 +986,7 @@ class Session:
         if d.ftype == "虎口":
             self._tiger_transitions(d.result, attrs, passed)
             if d.original_context is None:
-                context = self._tiger_context(set(fs) | set(passed))
+                context = self._tiger_preview_context(set(fs) | set(passed), d.result)
             else:
                 context = sorted(d.original_context - d.removed)
         attached = sorted(f for f in attached_map if f not in d.removed and f not in self.labels)
@@ -1641,7 +1647,7 @@ class Session:
                 "insert": self._global_insert_view(),
                 "slide": self._global_slide_view()}
 
-    def expand_global_tigers(self, manual_seed: int, seeds=(), manual: bool = False) -> dict:
+    def expand_global_tigers(self, manual_seed: int, seeds=(), manual: bool = False, removed_seeds=()) -> dict:
         """Queue-expand tiger seeds; earlier tiger faces become barriers.
 
         manual=True 表示队列由工程师人工确认，质量门只提示不拦截。
@@ -1657,29 +1663,29 @@ class Session:
         if manual_seed in self.labels:
             raise ValueError(f"该面已标注为「{self.labels[manual_seed]}」")
 
-        candidates = [int(s) for s in seeds if int(s) in self.m.faces]
-        if not candidates:
+        from .tiger_cap import connected_seeds
+        if not seeds:
             from .tiger_search import find_tiger_seeds
             found = find_tiger_seeds(self.m, manual_seed, self.params,
                                      self.labels, self.text_groups)
-            candidates = [int(item["face"]) for item in found["candidates"]]
-        ordered = [manual_seed]
-        for seed in candidates:
-            if seed != manual_seed and seed not in ordered:
-                ordered.append(seed)
-        ordered = ordered[:1] + sorted(ordered[1:],
-                                       key=lambda s: (-self.m.area_of(s), s))
+            seeds = [i for group in found["seed_groups"] for i in group]
+        ordered = list(dict.fromkeys([manual_seed, *map(int, seeds)]))
+        components = connected_seeds(self.m, ordered)
 
         labels = dict(self.labels)
+        for i in set(removed_seeds).difference(ordered):
+            labels.setdefault(i, "人工移除")
         reserved: set[int] = set()
         consumed: set[int] = set()
         groups: list[dict] = []
         errors: list[dict] = []
-        for seed in ordered:
-            if seed in labels or seed in reserved or seed in consumed:
+        for component in components:
+            seed = component[0]
+            if consumed.issuperset(component):
                 continue
             try:
-                result = self._grow_with_labels("虎口", seed, labels)
+                selected = seed if len(component) == 1 else component
+                result = self._grow_with_labels("虎口", selected, labels)
             except ValueError as exc:
                 errors.append({"seed_face": seed, "message": str(exc)})
                 continue
@@ -1703,7 +1709,8 @@ class Session:
             gate = quality_gate(self.m, "虎口", attrs)
             groups.append({
                 "group_id": f"GT-{len(groups) + 1:03d}",
-                "start_seed": seed,
+                "start_seed": seed, "seed_faces": list(result.start),
+                "selected_faces": component,
                 "consumed_seeds": sorted(s for s in ordered if s in occupied),
                 "faces": faces,
                 "passed_faces": passed,
@@ -2389,7 +2396,7 @@ class Session:
                 continue
             fs = r.faces()
             passed = r.passed()
-            context = self._tiger_context(set(fs) | set(passed)) if ftype == "虎口" else []
+            context = self._tiger_preview_context(set(fs) | set(passed), r) if ftype == "虎口" else []
             attached = sorted(f for f in runner_attachments(r)
                               if f not in self.labels)
             paint = sorted(set(fs) | set(passed) | set(attached) | set(context)) if ftype in ("虎口", "流道") else fs

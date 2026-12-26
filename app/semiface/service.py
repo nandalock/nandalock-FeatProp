@@ -69,6 +69,11 @@ class DiscardFollowupsReq(BaseModel):
     followup_ids: list[str]
 
 
+class TigerSearchReq(BaseModel):
+    seed_face: int
+    seed_faces: list[int] = []
+
+
 class SeedSearchReq(BaseModel):
     seed_face: int
     include_labeled: bool = False
@@ -95,6 +100,10 @@ class GlobalRunnerExpandReq(BaseModel):
     seeds: list[int] = []
     manual: bool = False
     manual_seeds: list[int] | None = None
+
+
+class TigerExpandReq(GlobalRunnerExpandReq):
+    removed_seeds: list[int] = []
 
 
 class GlobalGateExpandReq(BaseModel):
@@ -187,11 +196,17 @@ def runner_seeds(mid: str, req: SeedSearchReq):
                  req.include_labeled)
 
 
+@app.post("/models/{mid}/tiger/groups")
+def tiger_groups(mid: str, req: FacesReq):
+    from .tiger_cap import connected_seeds
+    return _call(lambda: {"groups": connected_seeds(_s(mid).m, req.face_ids)})
+
+
 @app.post("/models/{mid}/tiger/seeds")
-def tiger_seeds(mid: str, req: SeedSearchReq):
+def tiger_seeds(mid: str, req: TigerSearchReq):
     s = _s(mid)
     return _call(find_tiger_seeds, s.m, req.seed_face, s.params, s.labels,
-                 s.text_groups)
+                 s.text_groups, req.seed_faces)
 
 
 @app.post("/models/{mid}/insert/seeds")
@@ -312,8 +327,8 @@ def discard_global_runners(mid: str):
 
 
 @app.post("/models/{mid}/global/tigers/expand")
-def expand_global_tigers(mid: str, req: GlobalRunnerExpandReq):
-    return _call(_s(mid).expand_global_tigers, req.seed_face, req.seeds, req.manual)
+def expand_global_tigers(mid: str, req: TigerExpandReq):
+    return _call(_s(mid).expand_global_tigers, req.seed_face, req.seeds, req.manual, req.removed_seeds)
 
 
 @app.post("/models/{mid}/global/tigers/confirm")
