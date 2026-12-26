@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import logging
 import os
 import pickle
@@ -42,11 +43,15 @@ def _geometry_code_version() -> str:
     """Bump the on-disk cache when model construction code changes."""
     digest = hashlib.sha256()
     base = Path(__file__).resolve().parent
+    if Path(__file__).suffix.lower() == ".pyd":
+        # 发布包不带业务源码。使用构建时同一组几何文件的摘要，禁止用文件名兜底。
+        release = json.loads((base / "build_info.json").read_text("utf-8"))
+        version = release["geometry_version"]
+        if not isinstance(version, str) or len(version) != 16:
+            raise RuntimeError("无效的几何缓存版本，请重新部署 FeatProp")
+        return version
     for name in _GEOMETRY_FILES:
-        try:
-            digest.update((base / name).read_bytes())
-        except OSError:
-            digest.update(name.encode("utf-8"))
+        digest.update((base / name).read_bytes())
     return digest.hexdigest()[:16]
 
 

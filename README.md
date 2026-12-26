@@ -2,20 +2,20 @@
 
 [特征传播与阻断规则表](./FeatProp-特征传播与阻断规则.xlsx) 汇总 PowerCAM 的选面顺序、种子要求、扩散边界、加工归层和默认阈值。业务定义见[模具特征判定准则](docs/模具特征判定准则.md)。
 
-版本：0.1.1（见 `VERSION.txt`）
+版本见 `VERSION.txt`。
 
 SemiFace 是一个本地运行的半自动特征标注引擎。人在 PowerMill 里点一个种子面，服务按几何规则把整个特征“长”出来并自动填写属性卡；特征类型由人判断，必要时微调。
 
 - 几何内核：OCP（OpenCascade 7.8+，cadquery-ocp）
-- 接口：FastAPI，HTTP + JSON，默认 `http://127.0.0.1:8765`
+- PowerCAM 内置版通过 Python.NET 调用编译模块。独立服务提供 HTTP 接口，默认地址为 `http://127.0.0.1:8765`。
 - 运行时：自带内嵌 Python 3.12（`python/`），目标机器无需另装 Python
 - 特征类型：孔、坑位、镶件位、行位槽、虎口、流道、刻字、分型面、胶位面等，并自动给出坡度四类结果
 
-## 当前状态
+## PowerCAM 集成
 
-- 引擎与 HTTP 服务可用；测试件上 17 项自动化测试全部通过。
-- **PowerCAM / PowerMill 侧尚未接入**：本仓库只包含服务端，PowerCAM（VB.NET）源码中还没有调用本服务的代码。目前只能通过浏览器 `/docs` 或 HTTP 客户端测试。
-- 服务不直接操作 PowerMill：点选、高亮、灰显、建层都由 PowerCAM 侧实现。将来 PowerCAM 通过 REST 调用本服务，本服务只负责几何计算。
+带有 FeatProp 发布包的 PowerCAM 默认在进程内运行识别。业务模块由 Cython 全量编译成 `.pyd`，工程师只需启动 PowerCAM 和 PowerMILL。点选、高亮和写入组合仍由前端处理。
+
+详见[内置版构建、部署与验收](docs/PowerCAM集成FeatProp-PythonNET与PYD方案.md)。下文的服务启动步骤供独立 HTTP 调用和开发对照使用。
 
 ## 目录结构
 
@@ -114,7 +114,7 @@ python\python.exe -m uvicorn semiface.service:app --host 127.0.0.1 --port 8765
 - 引擎面号 = `TopExp.MapShapes(shape, FACE)` 的 1 起始索引，是服务加载 STEP 后内部枚举出的序号。
 - **它不是 PowerMill 的曲面编号**，两者没有直接对应关系。
 - 获取方式：`GET /models/{id}/faces` 返回每行的 `face` 编号和 `centroid` / `sample_point`。用位置与 PowerMill 中选中的曲面做匹配，即可得到引擎面号。
-- 不要硬编码面号：重新导出或修复模型后拓扑顺序可能变化。将来由 PowerCAM 侧做一次“曲面号 ↔ 引擎面号”映射表并缓存。
+- 不要硬编码面号：重新导出或修复模型后拓扑顺序可能变化。PowerCAM 通过 SurfaceMap 维护曲面名与引擎面号之间的映射。
 
 ## 测试
 

@@ -283,7 +283,7 @@ def describe_through(m, ctx, faces, params):
                 insert_score=score, insert_evidence=evidence, is_pit=False,
                 insertion_axis=t["installation_axis"], insertion_feasible=True,
                 insertion_score=1.0, insertion_containment=1.0,
-                insertion_measured_walls=len(body_ids) + len(rear_ids),
+                insertion_measured_walls=len(front) + len(rear),
                 insertion_undercut_faces=[], insertion_expansion_faces=[],
                 insertion_inward_ratio=0.0, insertion_outward_ratio=0.0,
                 insertion_sections=[], insertion_special="贯穿挂台",

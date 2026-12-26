@@ -1,7 +1,7 @@
 # semiface · 半自动面标注引擎 v0.1
 
 机器只做两件事：**传播**（点一个种子面，按几何规则把整个特征长出来）和**测量**（自动填属性卡）。
-特征类型由人判断。前端方案 B：PowerCAM（C#）在 PowerMill 里点选面，再调用本服务。
+特征类型由人判断。PowerCAM（VB.NET）读取 PowerMILL 选面，默认通过 Python.NET 调用内置版，也支持独立 HTTP 服务。详见[集成说明](../docs/PowerCAM集成FeatProp-PythonNET与PYD方案.md)。
 
 ## 目录
 
