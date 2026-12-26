@@ -35,13 +35,8 @@ SemiFace\
 │  ├─ tests\               自动化测试（含 test_part.step 测试件）
 │  ├─ README.md            引擎设计、完整接口表、面编号说明
 │  └─ requirements.txt
-├─ installer\
-│  └─ SemiFace.iss         Inno Setup 6 打包脚本
 ├─ python\                 内嵌 Python 3.12 运行时与依赖（约 303MB，交付产物）
-├─ install.bat             安装到 %LOCALAPPDATA%\SemiFace，创建桌面快捷方式
-├─ uninstall.bat           卸载
 ├─ start_service.bat       启动服务（默认 127.0.0.1:8765）
-├─ selftest.bat            自检：跑全部自动化测试并写 selftest_report.txt
 └─ VERSION.txt             版本号
 ```
 
@@ -62,13 +57,10 @@ SemiFace\
 ## 快速开始（使用）
 
 1. 把压缩包完整解压到任意目录（不要在压缩包里直接运行）。
-2. 双击 `install.bat`，默认安装到 `%LOCALAPPDATA%\SemiFace`，无需管理员权限，并在桌面创建快捷方式。
-   也可指定目录：`install.bat D:\SemiFace`。
-3. 运行安装目录里的 `selftest.bat`，看到 `[通过]` 即可使用。
-4. 双击桌面「SemiFace 半自动面标注服务」，或运行 `start_service.bat`。
-5. 浏览器打开 `http://127.0.0.1:8765/docs` 查看并试用接口。
+2. 双击 `start_service.bat` 启动后端，使用期间保持窗口打开。
+3. 浏览器打开 `http://127.0.0.1:8765/docs` 查看并试用接口。
 
-不想安装也可以直接双击 `start_service.bat` 绿色运行。换端口：`start_service.bat 8766`；换监听地址：`start_service.bat <端口> <地址>`。关闭窗口即停止服务。
+需要更换端口时可运行 `start_service.bat 8766`，指定监听地址可运行 `start_service.bat <端口> <地址>`。关闭窗口即停止服务。
 
 ## 开发与调试
 
@@ -126,13 +118,9 @@ python\python.exe -m uvicorn semiface.service:app --host 127.0.0.1 --port 8765
 
 ## 测试
 
-- **自检**：`selftest.bat`，跑完整测试（17 项），不占用 8765 端口，服务开着也能跑。
+- 按「开发与调试」中的 pytest 命令运行自动化测试。
 - **接口冒烟**：启动服务后用 `/docs` 调一轮 `load → faces → grow → similar → export`；测试件为 `app/tests/legacy/test_part.step`。
 - **注意**：每次 `load` 生成新的 `model_id`；已标注的面再次 `grow` 会返回 400「已标注」；质量门不通过时 `confirm` 返回 `status:"blocked"`，草稿保留。
-
-## 打包
-
-在 Windows 上安装 Inno Setup 6，打开 `installer/SemiFace.iss` 编译，输出 `installer/Output/SemiFace-Setup-0.1.1.exe`。打包脚本会收录 `python/` 运行时，编译前必须保证它存在。
 
 ## 已知限制
 
@@ -143,10 +131,9 @@ python\python.exe -m uvicorn semiface.service:app --host 127.0.0.1 --port 8765
 - 服务会话只存在内存中，重启即丢，客户端应及时调用 `/export` 落盘。
 - 服务无鉴权，设计上只监听本机；不要用 `0.0.0.0` 暴露到局域网。
 - `/docs` 的 Swagger UI 资源来自 jsdelivr CDN，离线/受限网络下可能白屏；接口本身不受影响，可用 `/openapi.json` 或任意 HTTP 客户端。
-- `python/` 是交付产物（约 303MB），建议不纳入版本库，但运行和打包必须保留。
+- `start_service.bat` 使用 `python/` 中的内嵌运行时。交付时请保留该目录。
 
 ## 相关文档
 
 - [`app/README.md`](app/README.md)：引擎设计、完整接口表、PowerCAM 调用示例
 - [`docs/几何内核与读取内容.md`](docs/几何内核与读取内容.md)：OCP 在 SemiFace 中如何读 STEP，以及 featrec 的 SMLib/usd-brep 读取内容
-- `installer/SemiFace.iss`：安装包脚本

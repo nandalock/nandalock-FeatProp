@@ -1270,6 +1270,20 @@ class Session:
     def get_followups(self) -> list[dict]:
         return _jsonable(self.pending_followups)
 
+    def discard_followups(self, followup_ids: list[str]) -> dict:
+        """只移除用户选定的待生成候选，按 ID 匹配以免列表过滤或刷新导致错删。"""
+        if self.draft is not None or self.batch:
+            raise ValueError("请先处理当前草稿或批量结果")
+        requested = set(followup_ids)
+        if not requested or not all(requested):
+            raise ValueError("请选择要放弃的后续候选")
+        if not requested.issubset(item["followup_id"] for item in self.pending_followups):
+            raise ValueError("后续候选已变化，请刷新后重新选择")
+        self.pending_followups[:] = [item for item in self.pending_followups
+                                     if item["followup_id"] not in requested]
+        return {"status": "discarded", "count": len(requested),
+                "pending_followups": self.get_followups()}
+
     # ------------------------------------------------------------ 批量后续特征
     def _remove_pending(self, item: dict) -> None:
         for i, x in enumerate(self.pending_followups):

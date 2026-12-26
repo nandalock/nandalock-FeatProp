@@ -244,6 +244,27 @@ def test_followup_http_endpoints(gate_step):
     assert any(x["feature_type"] == "胶位面" for x in q)
 
 
+def test_discard_pending_followups_http(gate_step):
+    c = TestClient(app)
+    mid = c.post("/models/load", json={"path": str(gate_step)}).json()["model_id"]
+    base = f"/models/{mid}"
+    runner = next(f["face"] for f in c.get(base + "/faces").json() if f["type"] == "cylinder")
+    c.post(base + "/grow", json={"seed_face": runner, "feature_type": "流道"}).raise_for_status()
+    saved = c.post(base + "/draft/confirm").json()
+    records = c.get(base + "/records").json()
+    q = saved["pending_followups"]
+    ids = [x["followup_id"] for x in q if x["feature_type"] == "水口"]
+    assert ids and records
+    url = base + "/followups/discard"
+    assert c.post(url, json={"followup_ids": ids + ["stale"]}).status_code == 400
+    assert c.get(base + "/followups").json() == q
+    result = c.post(url, json={"followup_ids": ids}).json()
+    remaining = [x for x in q if x["followup_id"] not in ids]
+    assert result["count"] == len(ids)
+    assert result["pending_followups"] == c.get(base + "/followups").json() == remaining
+    assert c.get(base + "/records").json() == records
+
+
 def test_batch_grow_confirm_discard(params, gate_step):
     s = Session.open(str(gate_step), params)
     s.grow(_runner_face(s.m).id, "流道")

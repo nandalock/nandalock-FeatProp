@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from time import perf_counter
 from dataclasses import asdict
 
 from fastapi import FastAPI, HTTPException
@@ -16,6 +17,7 @@ from pydantic import BaseModel
 
 from . import load_params
 from .model_cache import PreparedModels
+from .feature_parameters import feature_parameters
 from .seed_search import find_runner_seeds, find_runner_start
 from .session import Session, _jsonable
 from .insert_pocket import find_insert_seeds
@@ -24,7 +26,8 @@ from .tiger_search import find_tiger_seeds
 
 app = FastAPI(title="SemiFace 半自动面标注服务", version="0.1.0")
 SESSIONS: dict[str, Session] = {}
-PREPARED_MODELS = PreparedModels(disk_cache=True)
+# Keep only a few OCC shapes resident. Older projects use the binary disk cache.
+PREPARED_MODELS = PreparedModels(max_recent=3, disk_cache=True)
 logging.getLogger("uvicorn.error").info("SemiFace default rule_version=%s",
                                         load_params()["rule_version"])
 
@@ -60,6 +63,10 @@ class ExcludeReq(BaseModel):
 
 class BatchGrowReq(BaseModel):
     feature_type: str | None = None
+
+
+class DiscardFollowupsReq(BaseModel):
+    followup_ids: list[str]
 
 
 class SeedSearchReq(BaseModel):
@@ -139,12 +146,17 @@ def _call(fn, *a, **k):
 def load(req: LoadReq):
     try:
         params = load_params(req.params_path)
-        s = Session(PREPARED_MODELS.get(req.path, params), params, req.operator)
+        started = perf_counter()
+        model, origin = PREPARED_MODELS.get_with_source(req.path, params)
+        prepared = perf_counter()
+        s = Session(model, params, req.operator)
     except (ValueError, OSError) as e:
         raise HTTPException(400, str(e))
     mid = uuid.uuid4().hex[:12]
     SESSIONS[mid] = s
     return _ok({"model_id": mid, "face_count": len(s.m.faces), "slope_auto": s.slope,
+                "geometry_cache": origin, "geometry_ms": round((prepared - started) * 1000),
+                "session_ms": round((perf_counter() - prepared) * 1000),
                 "text_groups": s.text_groups, "params_version": params["params_version"], "rule_version": params["rule_version"],
                 "name_mapping": s.m.name_info})
 
@@ -418,6 +430,11 @@ def followups(mid: str):
     return _ok(_s(mid).get_followups())
 
 
+@app.post("/models/{mid}/followups/discard")
+def discard_followups(mid: str, req: DiscardFollowupsReq):
+    return _call(_s(mid).discard_followups, req.followup_ids)
+
+
 @app.post("/models/{mid}/followups/{index}/grow")
 def grow_followup(mid: str, index: int):
     return _call(_s(mid).start_followup, index)
@@ -475,6 +492,11 @@ def complement(mid: str):
 @app.post("/models/{mid}/text/box")
 def text_box(mid: str, req: FacesReq):
     return _call(_s(mid).text_box, req.face_ids)
+
+
+@app.get("/models/{mid}/feature_parameters")
+def model_feature_parameters(mid: str):
+    return _ok(feature_parameters(_s(mid)))
 
 
 @app.get("/models/{mid}/records")

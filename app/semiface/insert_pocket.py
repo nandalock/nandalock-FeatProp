@@ -655,6 +655,7 @@ def describe(m, ctx, faces, params):
                                        kind=op.kind) for a, op in mouths],
                 seat_type=seat_type, seat_supported=valid, exit_faces=sorted(exits),
                 open_directions=directions, effective_coverage=round(effective, 4),
+                floor_width=round(width, 4),
                 floor_aspect=round(sum(m.faces[i].area for i in floors) / width**2, 3),
                 depth_ratio=round(depth_ratio, 4), height_balance=round(height_balance, 4),
                 main_wall_count=len(main), wall_heights=heights,

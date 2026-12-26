@@ -103,3 +103,53 @@ def test_model_change_invalidates_cached_geometry_and_failed_load_can_retry(monk
     assert cache.get(str(source), same_geometry_new_rules).faces is (
         cache.get(str(source), geometry_b).faces)
     assert len(calls) == 4
+
+
+def test_disk_reuse_preserves_explicit_face_order_and_invalidates_changes(monkeypatch, tmp_path):
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+
+    def prepare(path, config):
+        shape = BRepPrimAPI_MakeBox(2, 3, 5).Shape()
+        index = model_cache.C.IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher()
+        model_cache.TopExp.MapShapes_s(shape, model_cache.TopAbs_FACE, index)
+        # Model IDs need not be the traversal order of the sewn shape.
+        topo = {7 - i: model_cache.TopoDS.Face(index.FindKey(i)) for i in range(1, 7)}
+        return Model(path, dict.fromkeys(topo), {}, {}, shape=shape, topo_faces=topo)
+
+    def signatures(model):
+        return {i: (face.Orientation(), model_cache.BRepTools.UVBounds_s(face))
+                for i, face in model.topo_faces.items()}
+
+    monkeypatch.setattr(model_cache, "load_model", prepare)
+    cache = tmp_path / "cache"
+    src = tmp_path / "sample.step"
+    src.write_bytes(b"step-1")
+    old = model_cache.PreparedModels(disk_cache=True, cache_dir=cache)
+    original, origin = old.get_with_source(str(src), {})
+    assert origin == "build"
+    assert old.get_with_source(str(src), {})[1] == "memory"
+
+    copy = tmp_path / "project" / src.name
+    copy.parent.mkdir()
+    copy.write_bytes(src.read_bytes())
+    new = model_cache.PreparedModels(disk_cache=True, cache_dir=cache)
+    restored, origin = new.get_with_source(str(copy), {})
+    assert origin == "disk" and restored.path == str(copy)
+    assert signatures(restored) == signatures(original)
+    assert new.get_with_source(str(copy), {"slope": {"angle": 20}})[1] == "build"
+    src.write_bytes(b"step-2")
+    assert new.get_with_source(str(src), {})[1] == "build"
+
+
+def test_cache_trim_respects_recency_and_byte_budget(tmp_path):
+    import os
+
+    cache = model_cache.PreparedModels(disk_cache=True, cache_dir=tmp_path,
+                                       max_disk=3, max_disk_bytes=10)
+    files = [tmp_path / f"{i}.sgc" for i in range(4)]
+    for i, path in enumerate(files):
+        path.write_bytes(b"12345")
+        os.utime(path, (i + 1, i + 1))
+    cache._touch(files[0])
+    cache._trim_disk(files[-1])
+    assert {p for p in files if p.exists()} == {files[0], files[-1]}
