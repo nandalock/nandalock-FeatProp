@@ -1768,8 +1768,8 @@ class Session:
         return self._expand_seats("行位槽", manual_seed, seeds, manual)
 
     def expand_global_inserts(self, manual_seed: int, seeds=(), manual: bool = False,
-                              manual_seeds=None) -> dict:
-        return self._expand_seats("镶件位", manual_seed, seeds, manual, manual_seeds)
+                              manual_seeds=None, expected_faces=None) -> dict:
+        return self._expand_seats("镶件位", manual_seed, seeds, manual, manual_seeds, expected_faces)
 
     def _insert_batch_plans(self, seeds):
         """标记占用前先核对底面归属，允许先点台阶、后点下层底面。"""
@@ -1801,7 +1801,8 @@ class Session:
                     -len(c["insert_plan"]), c["floor"]))
         return choices
 
-    def _expand_seats(self, feature, manual_seed, seeds, manual, manual_seeds=None):
+    def _expand_seats(self, feature, manual_seed, seeds, manual, manual_seeds=None,
+                      expected_faces=None):
         prefix = "GI" if feature == "镶件位" else "GS"
         explicit = None if manual_seeds is None else set(manual_seeds)
         reference_seed = (manual_seed if feature == "镶件位" and
@@ -1846,7 +1847,8 @@ class Session:
                 if ctx is not None and reserved.isdisjoint(ctx["insert_plan"]):
                     rule = make_rule(feature, self.params)
                     ctx = dict(ctx, blocked=frozenset(labels))
-                    result = grow(self.m, rule, [seed], ctx, labels, rule.passable)
+                    from .insert_geometry import plan_starts
+                    result = grow(self.m, rule, plan_starts(self.m, seed, ctx), ctx, labels, rule.passable)
                 else:
                     result = self._grow_with_labels(feature, seed, labels)
             except ValueError as exc:
@@ -1897,6 +1899,8 @@ class Session:
             "seed_faces": ordered, "groups": groups, "errors": errors,
         }
         if feature == "镶件位":
+            if expected_faces is not None and set(expected_faces) != reserved:
+                raise ValueError("镶件位选面归属已变化，请重新查找种子并核对勾选区域")
             preview["reference_seed"] = reference_seed
             self.global_insert = preview
         else:
@@ -1916,6 +1920,9 @@ class Session:
     def _confirm_seats(self, feature, g):
         if g is None or g["status"] != "preview":
             raise ValueError(f"没有待确认的{feature}队列预览")
+        if feature == "镶件位" and any(
+                i in self.labels for group in g["groups"] for i in group["paint_faces"]):
+            raise ValueError("镶件位候选面已有其他归属，请放弃后重新核对")
         blocked = [{"group_id": group["group_id"],
                     "seed_face": group["start_seed"],
                     "gate_errors": group["gate_errors"]}

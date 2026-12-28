@@ -474,7 +474,7 @@ def quality_gate(m, ftype, attrs) -> list[str]:
         if not attrs.get("seat_supported"):
             errs.append("贯穿安装位的台肩、背面围壁和主体截面不完整或不连通")
     elif ftype in POCKET_TYPES:
-        if not attrs.get("floor_faces"):
+        if not attrs.get("floor_faces") and not (ftype == "镶件位" and attrs.get("confirmed_faces")):
             errs.append("缺底面")
         if ftype == "镶件位" and attrs.get("pusher_conflict"):
             errs.append(f"底部有居中贯穿孔，请复核是否为推块（镶件位 {attrs['insert_score']} 分，"
@@ -491,6 +491,11 @@ def quality_gate(m, ftype, attrs) -> list[str]:
             required = attrs.get("min_wall_directions", 3)
             count = attrs.get("wall_direction_count", attrs.get("wall_count", 0))
             errs.append(f"围壁不足：需要底面和至少 {required} 个围壁方向（当前 {count} 个）")
+        if (ftype == "镶件位" and attrs.get("seat_supported") is False
+                and not attrs.get("open_directions") and "effective_coverage" in attrs):
+            errs.append(f"安装支撑不足，原底面有效覆盖率 {attrs['effective_coverage']:.2%}")
+        if ftype == "镶件位" and attrs.get("boundary_checked") and attrs.get("confidence") != "high":
+            errs.append(attrs.get("review_reason") or "安装证据不足，请复核分型、避空及虎口边界")
     elif ftype == "虎口":
         if not attrs.get("top_faces"):
             errs.append("缺台顶（或底面）")

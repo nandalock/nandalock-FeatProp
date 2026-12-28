@@ -90,6 +90,10 @@ class SeedSearchReq(BaseModel):
     include_labeled: bool = False
 
 
+class InsertSeedReq(BaseModel):
+    seed_face: int | None = None
+
+
 class PartingExpandReq(BaseModel):
     seeds: list[int]
     removed_seeds: list[int] = []
@@ -111,6 +115,10 @@ class GlobalRunnerExpandReq(BaseModel):
     seeds: list[int] = []
     manual: bool = False
     manual_seeds: list[int] | None = None
+
+
+class InsertExpandReq(GlobalRunnerExpandReq):
+    expected_faces: list[int] | None = None
 
 
 class TigerExpandReq(GlobalRunnerExpandReq):
@@ -221,7 +229,7 @@ def tiger_seeds(mid: str, req: TigerSearchReq):
 
 
 @operation("POST", "/models/{mid}/insert/seeds")
-def insert_seeds(mid: str, req: SeedSearchReq):
+def insert_seeds(mid: str, req: InsertSeedReq):
     s = _s(mid)
     return _call(find_insert_seeds, s.m, req.seed_face, s.params, s.labels)
 
@@ -271,7 +279,7 @@ def auto_seeds(mid: str, req: AutoSeedReq):
             result = search(s.m, None, s.params, s.labels)
         except ValueError as exc:
             raise OperationError(400, str(exc)) from exc
-        seed = result["reference"]["face"]
+        seed = result["reference"]["face"] if result.get("reference") else None
     else:
         raise OperationError(400, f"不支持自动定位起始面的类型：{req.feature_type}")
     result["auto_seed"] = seed
@@ -353,8 +361,9 @@ def discard_global_tigers(mid: str):
 
 
 @operation("POST", "/models/{mid}/global/inserts/expand")
-def expand_global_inserts(mid: str, req: GlobalRunnerExpandReq):
-    return _call(_s(mid).expand_global_inserts, req.seed_face, req.seeds, req.manual, req.manual_seeds)
+def expand_global_inserts(mid: str, req: InsertExpandReq):
+    return _call(_s(mid).expand_global_inserts, req.seed_face, req.seeds, req.manual,
+                 req.manual_seeds, req.expected_faces)
 
 
 @operation("POST", "/models/{mid}/global/inserts/confirm")

@@ -20,7 +20,7 @@
 | 孔 | [孔.md](孔.md) |
 | 坑位 | [坑位.md](坑位.md) |
 | 行位槽 | [规则摘要](行位槽.md) · [种子搜索与扩散指南](../README-行位槽种子搜索与扩散.md) |
-| 镶件位 | [规则摘要](镶件位.md) · [种子搜索与扩散指南](../README-镶件位种子搜索与扩散.md) |
+| 镶件位 | [规则摘要](镶件位.md) · [统一找种与扩散](镶件位.md#统一找种与扩散) · [种子搜索与扩散指南](../README-镶件位种子搜索与扩散.md) |
 | 胶位面 | [胶位面.md](胶位面.md) |
 | 碰穿面 | [碰穿面.md](碰穿面.md) |
 | 枕位面 | [枕位面.md](枕位面.md) |
@@ -56,6 +56,7 @@
 | `app/semiface/slide_groove.py` | 行位槽坐标系、包络、扩散判定、截面/滑动空间分析 |
 | `app/semiface/slide_search.py` | 行位槽全局相似搜索与自动起始面 |
 | `app/semiface/insert_pocket.py` | 镶件位支撑面、固定孔、分层轮廓、候选评分和虎口冲突处理 |
+| `app/semiface/insert_geometry.py` | 镶件位共用边界计算，核对底面、壁根和安装轮廓，排除外连分支与已确认面 |
 | `app/semiface/insert_frame.py` | 手选斜底的平面检查、局部高度和轮廓投影 |
 | `app/semiface/insert_support.py` | 外侧开口、有效壁高、侧孔、行位槽竞争与相似度 |
 | `app/semiface/chamfer.py` | 倒角公共几何检测、截面拟合、连续带分组与加工归层 |

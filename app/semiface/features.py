@@ -1988,19 +1988,30 @@ class SlideGrooveRule(Rule):
 
 
 class InsertPocketRule(Rule):
-    """有底与贯穿式镶件位只沿预搜索确认的安装轮廓生长。"""
+    """单点和队列沿同一安装轮廓生长。"""
     name = "镶件位"
 
     def normalize(self, m, seed, session):
         from .insert_pocket import SeatSearch
+        from .insert_geometry import InsertPlanner, plan_starts
         from .insert_through import available, through_plans
+        if seed in session.labels:
+            raise ValueError("请点未标注的安装面")
         for plan in through_plans(m, self.params):
             if seed in plan["insert_plan"]:
                 ctx = available(plan, session.labels)
                 if ctx is None:
                     raise ValueError("该贯穿安装位包含已标注的面，请先复核归属")
                 return [seed], ctx
-        search = SeatSearch(m, self.params, session.labels)
+        # 同一批种子共用一次全模边界分析，已标注范围变化后重新计算。
+        key = (id(m), frozenset(session.labels.items()))
+        if getattr(self, "_planner_key", None) != key:
+            self._planner = InsertPlanner(m, self.params, session.labels)
+            self._planner_key = key
+        ctx = self._planner.plan(seed)
+        if ctx:
+            return plan_starts(m, seed, ctx), ctx
+        search = self._planner.search
         if search.flat(seed):
             return [seed], search.build(seed)
         try:

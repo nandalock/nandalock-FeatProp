@@ -199,6 +199,13 @@ class SeatSearch:
         if (adjacent and adjacent <= joined and len(joined) >= cfg["min_shared_walls"]
                 and not self.has_fixing(floor)):
             return True
+        # 台肩可在原安装壁之间折回。须同时有共用上升壁、相切壁根及回到下层的过渡。
+        shared = rising.keys() & up.keys()
+        if (len(shared) >= cfg["min_shared_walls"] and not self.has_fixing(floor)
+                and any(self.m.edge(floor, v).etype == self.m.edge(v, w).etype == "tangent"
+                        for w in shared for v in up[w] - {w})
+                and any(down[w] - {w} for w in rising.keys() & down.keys())):
+            return True
         if not len(self.f[floor].tris):
             return False
         width = seat_width(self.f, {floor}, self.tol)
@@ -398,9 +405,18 @@ class SeatSearch:
             if n in self.labels or n in blocked or n in exits or self.flat(n) or self.f[n].outer_wall:
                 continue
             a = self.f[n]
-            # 已在台阶以下终止的外侧修边，不能再因碰到两张主体面被补回。
-            if any(j in floors and a.zmax <= self.f[j].zmin + self.tol
-                   and self.m.edge(n, j).etype != "tangent" for j in self.m.neighbors(n)):
+            # 外侧修边不能因碰到两张主体面被补回。台阶内侧的斜接片须回到已收下层壁。
+            below = {j for j in self.m.neighbors(n) if j in floors
+                     and a.zmax <= self.f[j].zmin + self.tol and self.m.edge(n, j).etype != "tangent"}
+            if below and not any(plan[j] == "INSERT_STEP" and
+                                 any(w in walls and n in via for w, via in self.links(j)[1].items())
+                                 for j in below):
+                continue
+            # 外槽可与两片安装壁相交。若只以非相切边碰壁、相切延伸均在轮廓外，
+            # 又未接到底面或台阶，不能仅凭接触数当成座内过渡。
+            contacts = set(self.m.neighbors(n)) & core
+            tangent = {j for j in self.m.neighbors(n) if self.m.edge(n, j).etype == "tangent"}
+            if contacts and contacts <= walls and tangent and tangent.isdisjoint(core):
                 continue
             # 弯曲接片的整体法向可能偏斜。须有局部接近立壁，且同时相切两张已确认侧壁。
             # 只补面，不作为搜索入口，避免沿圆角翻到顶面。
@@ -412,14 +428,16 @@ class SeatSearch:
             if (a.zmax - a.zmin <= self.band and (self.is_strip(n) or
                     all(self.m.edge(n, j).etype == "tangent" for j in self.m.neighbors(n)))
                     and min(abs(a.zmin-z) for z in levels) <= self.band and inside(n)
-                    and (len(set(self.m.neighbors(n)) & core) >= 2
+                    and (len(contacts) >= 2
                          or len(self.m.neighbors(n)) == 1)):
                 plan[n] = "INSERT_TRANSITION"
-        # 角部有时被 STEP 裁为仅存一条邻边的弯曲端片，只允许补一跳。
-        for i in set(plan) - core:
+        # 角部有时被 STEP 裁为端片。只补与新接片相邻且所有邻面均已在座内的面。
+        joined = set(plan)
+        for i in joined - core:
             for n in self.m.neighbors(i):
                 a = self.f[n]
-                if (n not in plan and n not in self.labels and n not in exits and len(self.m.neighbors(n)) == 1
+                if (n not in plan and n not in self.labels and n not in exits and n not in blocked
+                        and set(self.m.neighbors(n)) <= joined
                         and not a.outer_wall and a.stype != "plane" and not self.flat(n)
                         and a.zmax - a.zmin <= self.band and self.is_strip(n) and inside(n)):
                     plan[n] = "INSERT_TRANSITION"
@@ -473,6 +491,9 @@ def describe(m, ctx, faces, params):
     """重新按当前选面计量，避免手工移除的墙和底面继续贡献证据。"""
     if "through" in ctx:
         return describe_through(m, ctx, faces, params)
+    if "boundary" in ctx:
+        from .insert_geometry import combined_attributes
+        return combined_attributes(m, ctx, faces, params)
     frame = ctx.get("insert_frame")
     if frame:
         m = local_model(m, *frame, params)
@@ -679,7 +700,8 @@ def apply_insert_reference(ref, attrs, params):
     """手选底面可以佐证同类安装位。只补结构分，不替代安装、围壁或运动检查。"""
     p = params["features"]["镶件位"]
     cfg = p["retention"]
-    if not ref or ref.get("through_seat") or attrs.get("through_seat"):
+    if (not ref or ref.get("through_seat") or attrs.get("through_seat")
+            or "insert_evidence" not in ref or "insert_evidence" not in attrs):
         return
     match = similarity(ref, attrs, cfg)
     attrs["reference_similarity"] = match
@@ -710,7 +732,7 @@ def apply_insert_reference(ref, attrs, params):
         attrs.update(confidence="high", candidate_role="手选同类镶件")
 
 
-def find_insert_seeds(m, seed, params, labels=None):
+def _rank_seeds(m, seed, params, labels):
     search = SeatSearch(m, params, labels or {})
     if seed is not None and (seed not in m.faces or seed in search.labels):
         raise ValueError("请点未标注的安装底面、挂台台肩或贯穿安装位侧壁")
@@ -791,13 +813,98 @@ def find_insert_seeds(m, seed, params, labels=None):
                     pending.append(item)
             claimed.update(ctx["insert_plan"])
     high.sort(key=lambda x: (-x["score"], x["face"]))
-    if reference is None:
-        if not high:
-            raise ValueError("没有高置信镶件位，请手动点选安装底面、挂台台肩或通镶侧壁")
-        reference = high.pop(0)
     pending = [x for x in pending if x["feature"].get("through_seat") or x["face"] not in claimed]
-    return dict(reference=reference, candidates=high, pending=pending,
-                counts={"candidates": len(high), "review": len(pending)})
+    return reference, high, pending
+
+
+def find_insert_seeds(m, seed, params, labels=None):
+    """安装评分决定默认勾选，壁根与过渡边界决定同一组的实际选面。"""
+    from .insert_geometry import InsertPlanner
+    labels = labels or {}
+    if seed is not None and (seed not in m.faces or seed in labels):
+        raise ValueError("请点未标注的安装底面、挂台台肩或通镶侧壁")
+    planner = InsertPlanner(m, params, labels)
+    chosen = planner.plan(seed) if seed is not None else None
+    # 几何支撑有效但原底面建座失败时，仍保留手选组和独立高置信组。
+    ref_seed = chosen["floor"] if chosen else seed
+    if chosen and "boundary" in chosen and not chosen["installation"]:
+        ref_seed = None
+    reference, high, pending = _rank_seeds(m, ref_seed, params, labels)
+    if chosen:
+        attrs = describe(m, chosen, chosen["insert_plan"], params)
+        reference = dict(face=seed, feature=attrs, score=attrs["insert_score"])
+
+    # 斜底仍按倾角查同类。全模列表同时保留水平底和贯穿挂台的独立证据。
+    independent = []
+    if ref_seed is not None and reference and reference["feature"].get("inclination_deg"):
+        _, independent, horizontal = _rank_seeds(m, None, params, labels)
+        pending.extend(horizontal)
+    groups, reviews, taken = [], [], set()
+    by_face = {v["face"]: v for v in pending}
+    search = planner.search
+
+    def offer(i, source, item=None):
+        if i in taken or i in labels:
+            return False
+        ctx = planner.plan(i)
+        if ctx is None:
+            if item and item["feature"].get("through_seat"):
+                raw = next(t for t in through_plans(m, params) if i in t["insert_plan"])
+                ctx = available(raw, labels)
+            else:
+                try:
+                    ctx = search.for_seed(i).build(i)
+                except ValueError:
+                    return False
+        if not ctx or not taken.isdisjoint(ctx["insert_plan"]):
+            return False
+        plan = ctx["insert_plan"]
+        attrs = describe(m, ctx, plan, params)
+        if source == "high" and reference and seed is not None:
+            apply_insert_reference(reference["feature"], attrs, params)
+        if source == "high" and attrs["confidence"] != "high":
+            source = "review"
+        support = attrs.get("reference_floors") or attrs.get("floor_faces") or [i]
+        reason = attrs.get("review_reason") or (item or {}).get("review_reason", "")
+        if source == "review" and not reason and i in planner.index:
+            reason = planner.index[i]["review_reason"]
+        if source == "review" and not reason:
+            reason = "请复核固定条件和分型、虎口边界"
+        groups.append(dict(start_seed=i, seed_faces=support, faces=sorted(plan),
+                           source=source, checked=source != "review", review_reason=reason,
+                           score=attrs.get("insert_score"), seat_type=attrs.get("seat_type"),
+                           confirmed_faces=attrs.get("confirmed_faces", [])))
+        taken.update(plan)
+        if item is not None:
+            item.update(feature=attrs, score=attrs["insert_score"])
+        if source == "review":
+            reviews.append(dict(face=i, feature=attrs, score=attrs["insert_score"], review_reason=reason))
+        return source != "review"
+
+    if reference:
+        offer(seed, "manual", reference)
+    high = [item for item in high if offer(item["face"], "high", item)]
+    for item in independent:
+        offer(item["face"], "high", item)
+    for item in pending:
+        attrs = item["feature"]
+        if attrs.get("through_seat") or attrs.get("seal_count"):
+            offer(item["face"], "review", item)
+    for group in planner.regions:
+        i = group["start_seed"]
+        if planner.plan(i):
+            offer(i, "review", by_face.get(i))
+    # 有手选参考时，旧接口 candidates 表示同类起点。全模 groups 仍保留其他独立高置信座。
+    if seed is not None and reference:
+        high = [item for item in high if item["feature"]["seat_type"] == reference["feature"]["seat_type"]]
+    if reference is None and high:
+        reference = high.pop(0)
+    if not groups:
+        raise ValueError("没有高置信镶件位或可复核的安装区域，请手动点选安装面")
+    return dict(reference=reference, candidates=high, pending=reviews, groups=groups,
+                faces=sorted(taken), group_count=len(groups), errors=planner.errors,
+                counts={"candidates": len(high), "review": len(reviews),
+                        "checked": len(groups) - len(reviews)})
 
 
 def competes_with_tiger(m, i, params, labels):

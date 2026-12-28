@@ -2,8 +2,8 @@
 # 单位：mm / 度。拔模方向默认 +Z。
 # 所有阈值改这里，不改代码；每次改动请递增 params_version。
 # 规则速查见仓库根目录《FeatProp-特征传播与阻断规则.xlsx》。运行时以本文件和特征规则代码为准。
-params_version: "0.4.86"
-rule_version: "v0.7.53"
+params_version: "0.4.88"
+rule_version: "v0.7.55"
 
 pull_direction: [0, 0, 1]
 
@@ -97,6 +97,8 @@ features:
     vertical_wall_tol_deg: 0.5 # 围壁与 Z 轴夹角 ≤ 此值视为垂直
     floor_band_ratio: 0.3      # 底面识别：zmax ≤ 区域 zmin + 深度×此比例
   镶件位:
+    boundary:
+      min_width_rise_ratio: 3.0  # 相切壁根候选底面短边 / 过渡上升高度中位数
     through_seat:
       rear_band: 0.01          # 背面内环距模仁背侧极值 / 模仁厚度
       min_expansion: 0.015     # 实际承托面积 / 主体截面积

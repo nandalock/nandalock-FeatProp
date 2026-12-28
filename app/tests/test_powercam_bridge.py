@@ -40,6 +40,12 @@ def test_bridge_and_http():
     remote = "/models/" + second["model_id"]
     try:
         assert first["model_id"] != second["model_id"]
+        seeds = json.loads(dispatch("POST", local + "/insert/seeds", "{}"))
+        reply = api.post(remote + "/insert/seeds", json={})
+        assert reply.status_code == seeds.get("status", 200) in (200, 400)
+        if seeds["ok"]:
+            assert seeds["data"]["groups"] == reply.json()["groups"]
+        assert api.post(remote + "/insert/geometry", json={}).status_code == 404
         faces = request("GET", local + "/faces")
         assert faces == api.get(remote + "/faces").json()
         assert request("GET", local + "/coverage?top=2") == api.get(remote + "/coverage?top=2").json()
